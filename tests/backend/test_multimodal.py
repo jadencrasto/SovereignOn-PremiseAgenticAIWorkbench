@@ -56,34 +56,21 @@ def _make_png_bytes(width: int = 4, height: int = 4) -> bytes:
     return sig + ihdr + idat + iend
 
 
+def _encode_image(format: str, size: tuple[int, int]) -> bytes:
+    from io import BytesIO
+    from PIL import Image
+
+    image = BytesIO()
+    Image.new('RGB', size, 'red').save(image, format)
+    return image.getvalue()
+
+
 def _make_jpeg_bytes() -> bytes:
-    """Generate minimal valid JPEG bytes (SOI + EOI)."""
-    # Minimal JPEG: SOI + APP0 JFIF + SOF0 + EOI
-    # For test purposes, just check SOI and EOI markers
-    soi = b"\xff\xd8"
-    # Minimal APP0
-    app0 = b"\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
-    # SOF0 for 1x1 greyscale
-    sof0 = b"\xff\xc0\x00\x0b\x08\x00\x01\x00\x01\x01\x01\x11\x00"
-    # DHT (minimal)
-    dht = b"\xff\xc4\x00\x1f\x00\x00\x01\x05\x01\x01\x01\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b"
-    # SOS + scan + EOI
-    sos = b"\xff\xda\x00\x08\x01\x01\x00\x00?\x00\x7f\xa4\x00\xf4"
-    eoi = b"\xff\xd9"
-    return soi + app0 + sof0 + dht + sos + eoi
+    return _encode_image('JPEG', (1, 1))
 
 
 def _make_webp_bytes() -> bytes:
-    """Generate minimal valid WEBP bytes."""
-    # RIFF....WEBP header
-    riff = b"RIFF"
-    size = struct.pack("<I", 12)
-    webp = b"WEBP"
-    # VP8L chunk (minimal)
-    vp8l = b"VP8L\x08\x00\x00\x00\x2f\x00\x00\x00\x00\x00\xfe\xff\x03"
-    payload = webp + vp8l
-    file_size = struct.pack("<I", len(payload))
-    return riff + file_size + payload
+    return _encode_image('WEBP', (1, 1))
 
 
 # ===========================================================================
@@ -630,48 +617,28 @@ class TestMultimodalAPI:
     """API-level tests for multimodal endpoint."""
 
     @pytest.fixture
-    def app(self):
-        """Create a test FastAPI app with mocked state."""
-        from fastapi import FastAPI
+    def client(self, authenticated_route_app, checked_chat_models):
+        from types import SimpleNamespace
         from backend.api.chat import router as chat_router
 
-        test_app = FastAPI()
-        test_app.include_router(chat_router)
+        app, headers, memory = authenticated_route_app
+        app.include_router(chat_router)
+        checked_chat_models(app.state)
 
-        # Mock engine
-        mock_engine = MagicMock()
-        mock_engine._tool_registry = None
-
-        async def fake_chat_stream(session_id, message, model_id):
+        async def fake_chat_stream(*args, **kwargs):
             yield "Hello world"
             yield []
 
-        mock_engine.chat_stream = fake_chat_stream
-
-        async def fake_multimodal_stream(session_id, message, image_b64, model_id):
+        async def fake_multimodal_stream(*args, **kwargs):
+            assert kwargs['tools_enabled'] is False
+            assert kwargs['vision_model_id'] == 'ollama/synthetic-vision'
             yield {"type": "agent_status", "status": "analyzing_image"}
             yield "The image shows a chart."
-            yield []
 
-        mock_engine.chat_stream_with_tools_multimodal = fake_multimodal_stream
-
-        # Mock router
-        mock_router = MagicMock()
-        mock_router.resolve_model = MagicMock(return_value=("ollama", "qwen2.5:7b"))
-
-        from pathlib import Path
-        import tempfile
-        tmpdir = tempfile.mkdtemp()
-
-        test_app.state.engine = mock_engine
-        test_app.state.model_router = mock_router
-        test_app.state.upload_dir = Path(tmpdir)
-
-        return test_app
-
-    @pytest.fixture
-    def client(self, app):
-        return TestClient(app)
+        app.state.engine = SimpleNamespace(_memory=memory, _tool_registry=None, chat_stream=fake_chat_stream,
+                                           chat_stream_with_tools_multimodal=fake_multimodal_stream)
+        with TestClient(app, headers=headers) as client:
+            yield client
 
     def test_existing_json_chat_still_works(self, client):
         """POST /api/chat with JSON body should return SSE stream."""
@@ -693,14 +660,14 @@ class TestMultimodalAPI:
         assert response.status_code == 200
 
     def test_multimodal_invalid_image_extension_rejected(self, client):
-        """Uploading a .txt file as image should return 422."""
+        """The route rejects a non-image Content-Type before decoding."""
         from io import BytesIO
         response = client.post(
             "/api/chat/multimodal",
             data={"message": "What is this?"},
             files={"image": ("test.txt", BytesIO(b"not an image"), "text/plain")},
         )
-        assert response.status_code == 422
+        assert response.status_code == 415
 
     def test_multimodal_valid_png_accepted(self, client):
         """Uploading a valid PNG should return 200 SSE stream."""
@@ -712,6 +679,8 @@ class TestMultimodalAPI:
             files={"image": ("test.png", BytesIO(png_data), "image/png")},
         )
         assert response.status_code == 200
+        assert "The image shows a chart." in response.text
+        assert '"type":"done"' in response.text
 
     def test_sse_events_structure(self, client):
         """SSE stream should contain valid JSON event lines."""
@@ -731,25 +700,20 @@ class TestMultimodalAPI:
             assert "type" in parsed
 
     def test_multimodal_oversized_image_rejected(self, client):
-        """An oversized image should return 422."""
+        # Uncompressed deterministic pixels produce a genuine PNG over the configured 1 MiB cap.
         from io import BytesIO
-        # Patch via the module where ImageProcessor is defined
-        with patch("backend.multimodal.image_processor.ImageProcessor") as MockProcessorCls:
-            from backend.multimodal.image_processor import ImageValidationError
-            mock_proc = MagicMock()
-            mock_proc.process.side_effect = ImageValidationError(
-                message="Image too large (12.0 MB). Maximum allowed: 10.0 MB.",
-                code="oversized",
-            )
-            MockProcessorCls.return_value = mock_proc
+        from random import Random
+        from PIL import Image
 
-            png_data = _make_png_bytes()
-            response = client.post(
-                "/api/chat/multimodal",
-                data={"message": "What is this?"},
-                files={"image": ("big.png", BytesIO(png_data), "image/png")},
-            )
-        assert response.status_code == 422
+        image = BytesIO()
+        Image.frombytes('RGB', (640, 640), Random(25).randbytes(640 * 640 * 3)).save(image, 'PNG')
+        assert len(image.getbuffer()) > 1024 ** 2
+        response = client.post(
+            "/api/chat/multimodal",
+            data={"message": "Describe this image"},
+            files={"image": ("big.png", image.getvalue(), "image/png")},
+        )
+        assert response.status_code == 413
 
     def test_no_image_falls_back_to_text(self, client):
         """Request without image should use text-only path (no multimodal engine called)."""

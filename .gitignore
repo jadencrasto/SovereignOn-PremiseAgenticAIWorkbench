@@ -98,3 +98,9 @@ tests/backend/setup_batch2b3o_vm.ps1
 tests/backend/test_batch2b3o_vm_workflow.ps1
 docs/audit/phase1_5/BATCH2B3O2_ONE_COMMAND_VM_BOOTSTRAP_REPORT.md
 docs/audit/phase1_5/BATCH2B3O_NATIVE_VM_PACKAGE_REPORT.md
+
+# -----------------------------------------------------------------------------
+# Local Milestone, Review & Release Reports
+# -----------------------------------------------------------------------------
+LOCAL_L*.md
+RELEASE_R*.md

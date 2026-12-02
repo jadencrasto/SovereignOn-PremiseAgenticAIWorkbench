@@ -430,9 +430,11 @@ class TestFileWrite:
     async def test_write_file(self, tmp_path):
         fn = create_file_write(tmp_path)
         result = await fn(FileWriteInput(filename="output.txt", content="Hello!"))
-        assert result["filename"] == "output.txt"
+        assert result["display_name"] == "output.txt"
+        assert result["filename"] == f'{result["artifact_id"]}.txt'
         assert result["size_bytes"] == 6
-        assert (tmp_path / "output.txt").read_text() == "Hello!"
+        assert (tmp_path / result["filename"]).read_text(encoding='utf-8') == "Hello!"
+        assert not (tmp_path / "output.txt").exists()
 
     @pytest.mark.asyncio
     async def test_write_no_overwrite(self, tmp_path):
@@ -448,9 +450,10 @@ class TestFileWrite:
         """Traversal paths are sanitized — directory components stripped."""
         fn = create_file_write(tmp_path)
         result = await fn(FileWriteInput(filename="../../evil.txt", content="safe"))
-        # sanitize_filename strips path components, so the file is created safely
-        assert ".." not in result["filename"]
-        assert result["filename"] == "evil.txt"
+        assert result["display_name"] == "evil.txt"
+        assert result["filename"] == f'{result["artifact_id"]}.txt'
+        assert list(tmp_path.iterdir()) == [tmp_path / result["filename"]]
+        assert (tmp_path / result["filename"]).read_text(encoding='utf-8') == "safe"
 
     @pytest.mark.asyncio
     async def test_write_size_limit(self, tmp_path):
@@ -555,11 +558,10 @@ class TestToolCallParser:
         assert result is not None
         assert result["arguments"] == {}
 
-    def test_trailing_comma_recovery(self):
+    def test_trailing_comma_rejected(self):
         text = '<tool_call>\n{"name": "calculator", "arguments": {"expression": "2+2",}}\n</tool_call>'
         result = AgentEngine._parse_tool_call(text)
-        assert result is not None
-        assert result["name"] == "calculator"
+        assert result is None
 
     def test_extract_pre_tool_text(self):
         text = "I'll help with that.\n\n<tool_call>\n{\"name\":\"calc\"}\n</tool_call>"
@@ -580,13 +582,18 @@ class TestToolsAPI:
     """Test the GET /api/tools endpoint."""
 
     @pytest.fixture
-    def client(self):
+    def client(self, authenticated_route_app):
         from fastapi.testclient import TestClient
-        from backend.main import app
+        from backend.api.tools import router
+        from backend.main import _register_tools
 
-        # Ensure tool_registry exists on app state
-        with TestClient(app) as c:
-            yield c
+        app, headers, _ = authenticated_route_app
+        app.include_router(router)
+        registry = ToolRegistry()
+        _register_tools(registry, MagicMock(), tools_config={}, graph_service=None, cfg=app.state.settings)
+        app.state.tool_registry = registry
+        with TestClient(app, headers=headers) as client:
+            yield client
 
     def test_get_tools(self, client):
         resp = client.get("/api/tools")
@@ -594,13 +601,14 @@ class TestToolsAPI:
         data = resp.json()
         assert "tools" in data
         assert "total" in data
-        assert data["total"] == 13
+        assert data["total"] == 14
         names = [t["name"] for t in data["tools"]]
         expected_names = [
             "document_search",
             "file_list",
             "file_read",
             "calculator",
+            "unit_conversion",
             "file_write",
             "xlsx_report",
             "docx_create",
@@ -611,7 +619,7 @@ class TestToolsAPI:
             "model_scan",
             "security_diagnostics",
         ]
-        assert len(names) == 13
+        assert len(names) == 14
         for name in expected_names:
             assert name in names
 
@@ -661,20 +669,20 @@ class TestChatAPIToolsEnabled:
     """Test chat API with tools_enabled parameter."""
 
     @pytest.fixture
-    def client(self):
-        from unittest.mock import AsyncMock, MagicMock
+    def client(self, authenticated_route_app, checked_chat_models):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
         from fastapi.testclient import TestClient
-        from backend.main import app
+        from backend.api.chat import router
 
-        mock_engine = MagicMock()
-        mock_engine.chat = AsyncMock(return_value=("Hello from mock assistant!", []))
-        mock_engine.chat_stream_with_tools = AsyncMock()
-        mock_engine.chat_stream = AsyncMock()
-
-        with TestClient(app) as c:
-            c.app.state.engine = mock_engine
-            c.app.state.ollama_ok = True
-            yield c
+        app, headers, memory = authenticated_route_app
+        app.include_router(router)
+        checked_chat_models(app.state)
+        app.state.engine = SimpleNamespace(
+            _memory=memory, chat=AsyncMock(return_value=("Hello from mock assistant!", [])),
+        )
+        with TestClient(app, headers=headers) as client:
+            yield client
 
     def test_chat_with_tools_disabled(self, client):
         """When tools_enabled=false, should use plain streaming."""
@@ -696,6 +704,15 @@ class TestChatAPIToolsEnabled:
             "tools_enabled": True,
         })
         assert resp.status_code == 200
+        engine = client.app.state.engine
+        session_id = resp.json()["session_id"]
+        engine.chat.assert_awaited_once()
+        assert engine._memory._security_registry.rows()[0]["owner_id"] == "route-operator"
+        body = {"session_id": session_id, "message": "Must not reach inference", "stream": False}
+        assert client.post("/api/chat", json=body, headers={"Authorization": "Bearer invalid"}).status_code == 401
+        body["session_id"] = "client-invented-session"
+        assert client.post("/api/chat", json=body).status_code == 404
+        engine.chat.assert_awaited_once()
 
 
 class TestToolsConfigRegistration:
@@ -853,7 +870,7 @@ class TestToolsConfigRegistration:
     @pytest.mark.asyncio
     async def test_consistent_registration_when_graph_service_is_none(self):
         """
-        REG-01: Verify knowledge_graph_query remains represented in ToolRegistry (10 tools)
+        REG-01: Verify knowledge_graph_query remains represented in the tool catalog
         even when graph_service is None. Executing it returns a safe service-unavailable result.
         """
         from backend.main import _register_tools
@@ -865,7 +882,7 @@ class TestToolsConfigRegistration:
         # Call with graph_service=None
         _register_tools(reg, mock_retriever, tools_config={}, graph_service=None, cfg=settings)
 
-        assert len(reg.list_tools()) == 13
+        assert len(reg.list_tools()) == 14
         assert reg.has_tool("knowledge_graph_query")
 
         kg_tool = reg.get("knowledge_graph_query")

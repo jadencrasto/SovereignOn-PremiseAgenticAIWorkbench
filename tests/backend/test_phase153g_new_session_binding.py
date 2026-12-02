@@ -1,6 +1,6 @@
 from types import SimpleNamespace
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
 
 from backend.agent.conversation_registry import ConversationRegistry
 from backend.agent.memory import ConversationMemory
@@ -11,7 +11,7 @@ from backend.schemas.chat import ChatRequest
 
 
 @pytest.mark.asyncio
-async def test_new_nonstream_session_is_active_before_inference(tmp_path):
+async def test_new_nonstream_session_is_active_before_inference(tmp_path, chat_http_request):
     token = effective_owner.set('a')
     try:
         registry = ConversationRegistry(tmp_path / 'tasks.db')
@@ -24,7 +24,7 @@ async def test_new_nonstream_session_is_active_before_inference(tmp_path):
                 return 'synthetic', []
         user = User(id='a', username='a', password_hash='synthetic', role='operator', clearance='L1',
                     created_at='2026-01-01T00:00:00Z')
-        response = await chat(ChatRequest(session_id='new', message='synthetic', stream=False), None,
+        response = await chat(ChatRequest(message='synthetic', stream=False), chat_http_request(),
                               engine=Engine(), model_router=SimpleNamespace(resolve_model=lambda _: ('local','test')),
                               current_user=user)
         assert response.message.content == 'synthetic'
@@ -34,7 +34,7 @@ async def test_new_nonstream_session_is_active_before_inference(tmp_path):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('failure', ['begin', 'activate'])
-async def test_registry_failure_stops_inference_and_retry(tmp_path, monkeypatch, failure):
+async def test_registry_failure_stops_inference_and_retry(tmp_path, monkeypatch, failure, chat_http_request):
     token = effective_owner.set('a')
     try:
         registry = ConversationRegistry(tmp_path / 'tasks.db')
@@ -50,21 +50,24 @@ async def test_registry_failure_stops_inference_and_retry(tmp_path, monkeypatch,
                     created_at='2026-01-01T00:00:00Z')
         router = SimpleNamespace(resolve_model=lambda _: ('local', 'test'))
         monkeypatch.setattr(registry, failure, lambda *args: (_ for _ in ()).throw(OSError('synthetic failure')))
-        request = ChatRequest(session_id='new', message='synthetic', stream=False)
-        with pytest.raises(HTTPException):
-            await chat(request, None, engine=engine, model_router=router, current_user=user)
+        request = ChatRequest(message='synthetic', stream=False)
+        with pytest.raises(HTTPException) as error:
+            await chat(request, chat_http_request(), engine=engine, model_router=router, current_user=user)
+        assert error.value.status_code == 503
         assert not engine.called
         if failure == 'activate':
             assert registry.rows()[0]['state'] == 'pending'
-            with pytest.raises(HTTPException):
-                await chat(request, None, engine=engine, model_router=router, current_user=user)
+            pending = request.model_copy(update={'session_id': registry.rows()[0]['conversation_id']})
+            with pytest.raises(HTTPException) as error:
+                await chat(pending, chat_http_request(), engine=engine, model_router=router, current_user=user)
+            assert error.value.status_code == 404
             assert not engine.called
     finally:
         effective_owner.reset(token)
 
 
 @pytest.mark.asyncio
-async def test_new_plain_stream_binds_before_generator(tmp_path):
+async def test_new_plain_stream_binds_before_generator(tmp_path, chat_http_request):
     token = effective_owner.set('a')
     try:
         registry = ConversationRegistry(tmp_path / 'tasks.db')
@@ -76,7 +79,7 @@ async def test_new_plain_stream_binds_before_generator(tmp_path):
                 yield 'synthetic'
         user = User(id='a', username='a', password_hash='synthetic', role='operator', clearance='L1',
                     created_at='2026-01-01T00:00:00Z')
-        response = await chat(ChatRequest(session_id='new', message='hello', stream=True, tools_enabled=False), None,
+        response = await chat(ChatRequest(message='hello', stream=True, tools_enabled=False), chat_http_request(),
                               engine=Engine(), model_router=SimpleNamespace(resolve_model=lambda _: ('local','test')),
                               current_user=user)
         assert registry.rows()[0]['state'] == 'active'
@@ -88,11 +91,11 @@ async def test_new_plain_stream_binds_before_generator(tmp_path):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('mode', ['tool', 'planner', 'image'])
-async def test_new_other_streams_bind_before_dispatch(tmp_path, monkeypatch, mode):
+async def test_new_other_streams_bind_before_dispatch(tmp_path, monkeypatch, mode, chat_http_request, checked_chat_models):
     from io import BytesIO
-    from starlette.datastructures import UploadFile
+    from PIL import Image
+    from backend.config import Settings
     import backend.agent.planner as planner
-    import backend.multimodal.image_processor as image_processor
     token = effective_owner.set('a')
     try:
         registry = ConversationRegistry(tmp_path / 'tasks.db')
@@ -119,20 +122,29 @@ async def test_new_other_streams_bind_before_dispatch(tmp_path, monkeypatch, mod
         monkeypatch.setattr(planner, 'is_general_knowledge_query', lambda *_: False)
         monkeypatch.setattr(planner, 'should_use_planning', lambda **_: mode == 'planner')
         if mode == 'image':
-            class FakeProcessor:
-                def __init__(self, **kwargs): pass
-                def process(self, **kwargs):
-                    return SimpleNamespace(attachment_id='11111111-1111-4111-8111-111111111111',
-                        original_filename='synthetic.png', mime_type='image/png', size_bytes=1,
-                        width=1, height=1, base64_data='AA==')
-            monkeypatch.setattr(image_processor, 'ImageProcessor', FakeProcessor)
-            request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(upload_dir=tmp_path)))
-            response = await chat_multimodal(request, engine=Engine(), model_router=router, message='synthetic',
-                session_id='new', model=None, stream=True, tools_enabled=True,
-                image=UploadFile(filename='synthetic.png', file=BytesIO(b'x')), current_user=user)
+            app = FastAPI()
+            state = app.state
+            state.settings = Settings(_env_file=None, ollama_base_url='http://127.0.0.1:11434')
+            state.upload_dir = tmp_path
+            router = checked_chat_models(state)
+            png = BytesIO()
+            Image.new('RGB', (4, 4), 'red').save(png, 'PNG')
+            payload = (b'--fixture\r\nContent-Disposition: form-data; name="image"; filename="synthetic.png"\r\n'
+                       b'Content-Type: image/png\r\n\r\n' + png.getvalue() + b'\r\n--fixture--\r\n')
+
+            async def receive():
+                return {'type': 'http.request', 'body': payload, 'more_body': False}
+
+            request = chat_http_request(app=app, path='/api/chat/multimodal',
+                                        headers=[(b'content-type', b'multipart/form-data; boundary=fixture')],
+                                        receive=receive)
+            async with request.form() as form:
+                response = await chat_multimodal(request, engine=Engine(), model_router=router, message='synthetic',
+                    session_id=None, model=None, vision_model=None, stream=True, tools_enabled=True,
+                    image=form['image'], current_user=user)
         else:
-            response = await chat(ChatRequest(session_id='new', message='synthetic workflow', stream=True, tools_enabled=True),
-                                  None, engine=Engine(), model_router=router, current_user=user)
+            response = await chat(ChatRequest(message='synthetic workflow', stream=True, tools_enabled=True),
+                                  chat_http_request(), engine=Engine(), model_router=router, current_user=user)
         chunks = [chunk async for chunk in response.body_iterator]
         assert any('synthetic' in chunk for chunk in chunks)
         assert calls == [(mode, 'active')]

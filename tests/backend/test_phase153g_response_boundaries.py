@@ -22,7 +22,7 @@ def fixture(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_nonstream_runtime_error_does_not_disclose_internal_path(tmp_path):
+async def test_nonstream_runtime_error_does_not_disclose_internal_path(tmp_path, chat_http_request):
     token = effective_owner.set('a')
     try:
         _, memory, user, router = fixture(tmp_path)
@@ -31,7 +31,7 @@ async def test_nonstream_runtime_error_does_not_disclose_internal_path(tmp_path)
             async def chat(self, *args, **kwargs):
                 raise RuntimeError(r'C:\private\artifacts\opaque.bin')
         with pytest.raises(HTTPException) as exc:
-            await chat(ChatRequest(session_id='s', message='hello', stream=False), None,
+            await chat(ChatRequest(session_id='s', message='hello', stream=False), chat_http_request(),
                        engine=Engine(), model_router=router, current_user=user)
         assert exc.value.status_code == 503
         assert 'private' not in str(exc.value.detail)
@@ -41,7 +41,7 @@ async def test_nonstream_runtime_error_does_not_disclose_internal_path(tmp_path)
 
 
 @pytest.mark.asyncio
-async def test_nonstream_revoked_after_generation_is_not_returned(tmp_path):
+async def test_nonstream_revoked_after_generation_is_not_returned(tmp_path, chat_http_request):
     token = effective_owner.set('a')
     try:
         registry, memory, user, router = fixture(tmp_path)
@@ -51,7 +51,7 @@ async def test_nonstream_revoked_after_generation_is_not_returned(tmp_path):
                 registry.revoke('s')
                 return 'synthetic secret', []
         with pytest.raises(HTTPException) as exc:
-            await chat(ChatRequest(session_id='s', message='hello', stream=False), None,
+            await chat(ChatRequest(session_id='s', message='hello', stream=False), chat_http_request(),
                        engine=Engine(), model_router=router, current_user=user)
         assert exc.value.status_code == 404
     finally:
@@ -59,7 +59,7 @@ async def test_nonstream_revoked_after_generation_is_not_returned(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_approval_intercept_revoked_before_emission(tmp_path):
+async def test_approval_intercept_revoked_before_emission(tmp_path, chat_http_request):
     token = effective_owner.set('a')
     try:
         registry, memory, user, router = fixture(tmp_path)
@@ -70,7 +70,7 @@ async def test_approval_intercept_revoked_before_emission(tmp_path):
             _approval_manager = SimpleNamespace(get_pending_for_task=lambda _: SimpleNamespace(approval_id='p'))
             async def resume_agent_task(self, **kwargs):
                 yield 'synthetic secret'
-        response = await chat(ChatRequest(session_id='s', message='approve', stream=True), None,
+        response = await chat(ChatRequest(session_id='s', message='approve', stream=True), chat_http_request(),
                               engine=Engine(), model_router=router, current_user=user)
         registry.revoke('s')
         chunks = [chunk async for chunk in response.body_iterator]
@@ -80,7 +80,7 @@ async def test_approval_intercept_revoked_before_emission(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_approval_intercept_stops_after_revocation(tmp_path):
+async def test_approval_intercept_stops_after_revocation(tmp_path, chat_http_request):
     token = effective_owner.set('a')
     try:
         registry, memory, user, router = fixture(tmp_path)
@@ -93,7 +93,7 @@ async def test_approval_intercept_stops_after_revocation(tmp_path):
                 yield 'first'
                 registry.revoke('s')
                 yield 'synthetic secret'
-        response = await chat(ChatRequest(session_id='s', message='approve', stream=True), None,
+        response = await chat(ChatRequest(session_id='s', message='approve', stream=True), chat_http_request(),
                               engine=Engine(), model_router=router, current_user=user)
         chunks = [chunk async for chunk in response.body_iterator]
         assert any('first' in chunk for chunk in chunks)
@@ -104,12 +104,13 @@ async def test_approval_intercept_stops_after_revocation(tmp_path):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('case', ['recreate', 'registry_error', 'cross_owner'])
-async def test_nonstream_revalidates_identity_and_registry(tmp_path, monkeypatch, case):
+async def test_nonstream_revalidates_identity_and_registry(tmp_path, monkeypatch, case, chat_http_request):
     token = effective_owner.set('a')
     try:
         registry, memory, user, router = fixture(tmp_path)
         if case == 'cross_owner':
-            effective_owner.set('b')
+            effective_owner.reset(token)
+            token = effective_owner.set('b')
             user = user.model_copy(update={'id': 'b', 'username': 'b'})
         class Engine:
             _memory = memory
@@ -121,7 +122,7 @@ async def test_nonstream_revalidates_identity_and_registry(tmp_path, monkeypatch
                     monkeypatch.setattr(registry, 'observed_revoked', lambda *_: (_ for _ in ()).throw(OSError('private path')))
                 return 'synthetic secret', []
         with pytest.raises(HTTPException) as exc:
-            await chat(ChatRequest(session_id='s', message='hello', stream=False), None,
+            await chat(ChatRequest(session_id='s', message='hello', stream=False), chat_http_request(),
                        engine=Engine(), model_router=router, current_user=user)
         assert exc.value.status_code == 404
         assert 'private path' not in str(exc.value.detail)
