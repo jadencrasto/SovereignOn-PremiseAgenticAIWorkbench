@@ -28,6 +28,17 @@ test('image history carries attachment metadata without a preview URL', async ()
 });
 test('sidebar loads server records without duplication and preserves withheld state',async()=>{const tree=await setup();const row=find(tree,n=>n.type==='div'&&n.props?.className?.includes('group p-3'));assert.ok(row);await row.props.onClick();assert.equal(selected.length,1);assert.equal(selected[0].messages[1].withheld,true);assert.equal(selected[0].createdAt,Date.parse('2026-01-01T00:00:00Z'))});
 test('history maps persisted incomplete responses to their visible states',async()=>{const tree=await setup();records.a.messages[1].response_state='interrupted';const row=find(tree,n=>n.type==='div'&&n.props?.className?.includes('group p-3'));await row.props.onClick();assert.equal(selected[0].messages[1].workflowStatus,'interrupted')});
+test('saved activity follows the server disclosure state for each assistant reply', async () => {
+  await setup();
+  const result = { type: 'tool_result', tool: 'calculator', success: true, invocation_id: '00000000-0000-0000-0000-000000000001' };
+  records.a.messages[1].tool_events = [result];
+  records.a.messages.push({ id: 'public-answer', role: 'assistant', content: '42', withheld: false, tool_events: [result] });
+  const session = await mod.exports.loadSession('a');
+  assert.equal(session.messages[1].activityFromHistory, false);
+  assert.deepEqual(session.messages[1].toolEvents, []);
+  assert.equal(session.messages[2].activityFromHistory, true);
+  assert.deepEqual(session.messages[2].toolEvents, [result]);
+});
 test('sidebar rename uses confirmed server title and updates parent',async()=>{let tree=await setup();byTitle(tree,'Rename').props.onClick(event);tree=render();const field=find(tree,n=>n.type==='input'&&n.props?.value==='Original');field.props.onChange({target:{value:'Renamed'}});tree=render();await byTitle(tree,'Save').props.onClick(event);assert.deepEqual(renamed,[['a','Renamed'],['parent','a','Renamed']]);assert.ok(find(render(),n=>n.type==='h3'&&n.props.children.includes('Renamed')))});
 test('sidebar deletion waits for confirmation and server response',async()=>{let tree=await setup();global.window.confirm=()=>false;byTitle(tree,'Delete').props.onClick(event);assert.deepEqual(deleted,[]);global.window.confirm=()=>true;byTitle(tree,'Delete').props.onClick(event);await tick();assert.deepEqual(deleted,['a']);assert.equal(find(render(),n=>n.type==='h3'&&n.props.children.includes('Original')),undefined)});
 test('delayed deletion does not clear a newly selected conversation',async()=>{props.currentSessionId='a';let cleared=0;const oldCallback=props.onNewChat,oldRemove=mocksApi.clearSession;props.onNewChat=()=>cleared++;let resolve;try{const tree=await setup();mocksApi.clearSession=()=>new Promise(r=>{resolve=r});byTitle(tree,'Delete').props.onClick(event);props.currentSessionId='b';render();resolve();await tick();assert.equal(cleared,0)}finally{props.currentSessionId='a';props.onNewChat=oldCallback;mocksApi.clearSession=oldRemove}});

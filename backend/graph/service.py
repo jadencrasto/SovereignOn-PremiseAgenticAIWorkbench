@@ -45,6 +45,9 @@ class KnowledgeGraphService:
         # Seed base topology on initialization
         self.store.seed_static_topology()
 
+    def topology_available(self) -> bool:
+        return self.store.topology_available()
+
     def extract_and_index_document(
         self,
         document: Document,

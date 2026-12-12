@@ -1,4 +1,4 @@
-import { apiRequest } from './client';
+import { apiRequest, sessionFetch } from './client';
 import type { TaskListResponse, TaskDetail, ApprovalRequest } from '../types';
 
 /**
@@ -6,18 +6,19 @@ import type { TaskListResponse, TaskDetail, ApprovalRequest } from '../types';
  */
 export async function fetchTasks(
   limit: number = 50,
-  status?: string
+  status?: string,
+  signal?: AbortSignal
 ): Promise<TaskListResponse> {
   const params = new URLSearchParams({ limit: String(limit) });
   if (status) params.set('status', status);
-  return apiRequest<TaskListResponse>(`/api/tasks?${params.toString()}`);
+  return apiRequest<TaskListResponse>(`/api/tasks?${params.toString()}`, { signal });
 }
 
 /**
  * Phase 6: Fetch full detail for a specific task.
  */
-export async function fetchTask(taskId: string): Promise<TaskDetail> {
-  return apiRequest<TaskDetail>(`/api/tasks/${encodeURIComponent(taskId)}`);
+export async function fetchTask(taskId: string, signal?: AbortSignal): Promise<TaskDetail> {
+  return apiRequest<TaskDetail>(`/api/tasks/${encodeURIComponent(taskId)}`, { signal });
 }
 
 /**
@@ -25,7 +26,7 @@ export async function fetchTask(taskId: string): Promise<TaskDetail> {
  * Returns an SSE stream (handled via fetch, not apiRequest).
  */
 export async function approveTaskStep(taskId: string): Promise<Response> {
-  return fetch(`/api/tasks/${encodeURIComponent(taskId)}/approve`, {
+  return sessionFetch(`/api/tasks/${encodeURIComponent(taskId)}/approve`, {
     method: 'POST',
     credentials: 'include',
     headers: {
@@ -44,7 +45,7 @@ export async function rejectTaskStep(
   taskId: string,
   reason: string = ''
 ): Promise<Response> {
-  return fetch(`/api/tasks/${encodeURIComponent(taskId)}/approve`, {
+  return sessionFetch(`/api/tasks/${encodeURIComponent(taskId)}/approve`, {
     method: 'POST',
     credentials: 'include',
     headers: {
@@ -59,11 +60,12 @@ export async function rejectTaskStep(
  * Phase 6: Cancel a running or paused task.
  */
 export async function cancelTask(
-  taskId: string
+  taskId: string,
+  signal?: AbortSignal
 ): Promise<{ task_id: string; status: string; message: string }> {
   return apiRequest<{ task_id: string; status: string; message: string }>(
     `/api/tasks/${encodeURIComponent(taskId)}/cancel`,
-    { method: 'POST' }
+    { method: 'POST', signal }
   );
 }
 

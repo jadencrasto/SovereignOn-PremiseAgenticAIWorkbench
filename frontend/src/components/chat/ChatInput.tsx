@@ -17,6 +17,7 @@ import {
 
 interface ChatInputProps {
   onSendMessage: (text: string, image?: File) => void;
+  canSubmitMessage?: (text: string, image?: File) => boolean;
   onStopStream: () => void;
   stopDisabled?: boolean;
   isStreaming: boolean;
@@ -62,6 +63,7 @@ function previewError(csv: boolean, range: TextFileLineRange | undefined, status
 
 export const ChatInput: React.FC<ChatInputProps> = ({
   onSendMessage,
+  canSubmitMessage,
   onStopStream,
   stopDisabled = false,
   isStreaming,
@@ -157,6 +159,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
       else onSendTextFile?.(value.trim(), textFile.file);
       removeTextFile();
     } else {
+      if (canSubmitMessage?.(value.trim(), attachedImage ?? undefined) === false) return;
       onSendMessage(value.trim(), attachedImage ?? undefined);
     }
     setValue('');
@@ -167,7 +170,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
     if (textareaRef.current) {
       textareaRef.current.style.height = 'auto';
     }
-  }, [value, isStreaming, onSendMessage, attachedImage, imagePreviewUrl, sendBlocked, imageBlocked,
+  }, [value, isStreaming, onSendMessage, canSubmitMessage, attachedImage, imagePreviewUrl, sendBlocked, imageBlocked,
     textFile, textFiles, sendBatch, textFileBlocked, onSendTextFile, onSendTextFiles, removeTextFile]);
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -182,7 +185,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
     const el = textareaRef.current;
     if (el) {
       el.style.height = 'auto';
-      el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+      el.style.height = `${Math.min(el.scrollHeight, Math.min(112, window.innerHeight * 0.18))}px`;
     }
   };
 
@@ -304,10 +307,12 @@ export const ChatInput: React.FC<ChatInputProps> = ({
     if (files.length === 1) return loadTextPreview(files[0]);
   };
 
-  const canSend = !isStreaming && !textFileBlocked && !(attachedImage ? imageBlocked : sendBlocked) && value.trim().length > 0;
+  const canSend = !isStreaming && !textFileBlocked && !(attachedImage ? imageBlocked : sendBlocked) && value.trim().length > 0 &&
+    (textFile || canSubmitMessage?.(value.trim(), attachedImage ?? undefined) !== false);
 
   return (
-    <div className="shrink-0 border-t border-slate-200 bg-white px-6 py-4 font-sans shadow-sm">
+    <section aria-label="Chat composer" className="shrink-0 border-t border-slate-200 bg-white px-3 py-2 font-sans shadow-sm sm:px-4">
+      <div className="max-h-[23dvh] overflow-y-auto">
       {(attachedImage ? imageStatus : sendStatus) && <p role="status" className="text-xs text-slate-600 mb-2">{attachedImage ? imageStatus : sendStatus}</p>}
       {hasEarlierImage && !attachedImage && !textFiles.length && !isStreaming && (
         <p className="text-xs text-slate-600 mb-2">Reattach the image to ask another question about it.</p>
@@ -481,7 +486,8 @@ export const ChatInput: React.FC<ChatInputProps> = ({
       )}
 
       {/* Input row */}
-      <div className="flex items-end gap-3">
+      </div>
+      <div className="flex flex-wrap items-end gap-2 sm:flex-nowrap">
         {(!textOnly || localImage) && <>
         <input
           ref={fileInputRef}
@@ -520,7 +526,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
         </>}
 
         {/* Text Area */}
-        <div className="relative min-w-0 flex-1">
+        <div className="relative min-w-36 flex-1 sm:min-w-0">
           <textarea
             ref={textareaRef}
             id="chat-input-textarea"
@@ -540,7 +546,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
               bg-slate-50 px-4 py-3 text-sm text-slate-800 font-sans
               placeholder:text-slate-400 focus:outline-none focus:border-blue-400 focus:ring-1 focus:ring-blue-400
               transition-all disabled:opacity-50
-              min-h-[44px] max-h-[160px] leading-relaxed
+              min-h-[44px] max-h-[min(112px,18dvh)] leading-relaxed
             "
             style={{ height: 'auto' }}
           />
@@ -583,7 +589,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
         </div>
       </div>
 
-      <div className="mt-3 flex items-center justify-between text-xs text-slate-400">
+      <div className="mt-1.5 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-xs text-slate-500">
         <span>Enter to send, Shift + Enter for new line</span>
         {localImage && <span className="text-slate-600">
           {imageBlocked && imageStatus ? imageStatus : 'Local images · PNG, JPEG and WebP · up to 2 MiB'}
@@ -596,6 +602,6 @@ export const ChatInput: React.FC<ChatInputProps> = ({
           PDF, DOCX and XLSX chat attachments are unavailable.
         </span>}
       </div>
-    </div>
+    </section>
   );
 };

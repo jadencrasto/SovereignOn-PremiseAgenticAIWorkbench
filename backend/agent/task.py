@@ -93,6 +93,8 @@ class TaskState(BaseModel):
     session_id: str
     user_request: str
     plan: Optional[AgentPlan] = None
+    # Preserve storage presence when malformed plan JSON cannot be reconstructed.
+    plan_present: bool = Field(default=False, exclude=True)
     current_step_idx: int = 0
     status: str = Field(default=TaskStatus.PENDING)
     result: Optional[str] = None
@@ -616,6 +618,7 @@ class TaskManager:
             session_id=row["session_id"],
             user_request=row["user_request"],
             plan=plan,
+            plan_present=row.get('plan_json') is not None,
             current_step_idx=row.get("current_step_idx", 0),
             status=row["status"],
             result=row.get("result"),

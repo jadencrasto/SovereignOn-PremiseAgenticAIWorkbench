@@ -36,6 +36,7 @@ mocks['./localTurns']=localTurnsMod.exports;
 mocks['./LocalKnowledgePanel']={LocalKnowledgePanel};
 function LocalDraftPanel(){}
 mocks['./LocalDraftPanel']={LocalDraftPanel};
+mocks['../../api/workflows']={workflowRequestMessage: (_error, fallback) => fallback};
 function WorkflowClarification(){}
 mocks['./WorkflowClarification']={WorkflowClarification};
 mocks['./ChatHistorySidebar'].loadSession = id => historyImpl(id);
@@ -46,6 +47,7 @@ mocks['../../context/WorkbenchContext'].useWorkbench = () => {
     capabilities: localOffline ? null : { run_profile: 'local_dev',
       local_knowledge: localKnowledgeAvailable ? { available: true, mode: 'bounded_lexical' } : undefined } } : state;
 };
+mocks['../../api/client'] = { sessionFetch: (...args) => fetch(...args) };
 const file=path.resolve(__dirname,'../src/components/chat/ChatView.tsx');const out=ts.transpileModule(fs.readFileSync(file,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.React,esModuleInterop:true}}).outputText;const mod=new Module(file,module);mod.filename=file;mod.paths=Module._nodeModulePaths(path.dirname(file));let orig=mod.require.bind(mod);mod.require=n=>Object.hasOwn(mocks,n)?mocks[n]:orig(n);mod._compile(out,file);
 function render(){cursor=0;effects=[];return mod.exports.ChatView()} function find(n,t){if(!n||typeof n!=='object')return;if(n.type===t)return n;for(let c of n.props?.children||[]){let x=find(c,t);if(x)return x}} function parts(){let tree=render();return {tree,input:find(tree,ChatInput).props,list:find(tree,MessageList).props,sidebar:find(tree,ChatHistorySidebar)?.props}} function setup(){slots=[];requests=[];parts();slots[3]='server-session';return parts()}
 function button(node, label) {
@@ -53,15 +55,48 @@ function button(node, label) {
   if (node?.type === 'button' && (node.props.children.includes(label) || node.props.title === label)) return node.props;
   return node?.props ? button(node.props.children, label) : undefined;
 }
+test('only local development Chat mounts the conversation draft panel', () => {
+  try {
+    localMode = false;
+    assert.equal(find(setup().tree, LocalDraftPanel), undefined);
+    localMode = true;
+    assert.equal(find(setup().tree, LocalDraftPanel).props.sessionId, 'server-session');
+  } finally {
+    localMode = false;
+  }
+});
+
+function evidencePair(id) {
+  return [{ id, role: 'user', content: `Question ${id}`, localTurn: { state: 'completed', assistant_id: `reply-${id}` } },
+    { id: `reply-${id}`, role: 'assistant', content: 'Recorded evidence',
+      localKnowledge: { state: 'grounded', citations: [] } }];
+}
+
 test('chat sends draft intent with the selected conversation evidence and restores the completed draft turn', async (t) => {
   localMode = localKnowledgeAvailable = true;
+  const previousDocument = global.document;
   t.after(() => {
     localMode = localKnowledgeAvailable = false;
     historyImpl = async () => ({ id: 'server-session', title: 'Conversation', messages: [] });
+    global.document = previousDocument;
   });
-  const initial = setup().tree;
-  find(initial, LocalKnowledgePanel).props.setActive(true);
-  find(initial, LocalDraftPanel).props.onSelection(['first-evidence', 'second-evidence']);
+  const initial = setup();
+  button(initial.tree, 'Open Chat History').onClick();
+  parts().sidebar.onSelectSession({ id: 'server-session', title: 'Conversation',
+    messages: [...evidencePair('first-evidence'), ...evidencePair('second-evidence')] });
+  let focused = false;
+  const panel = { open: false, querySelector: () => ({ focus: () => { focused = true; } }) };
+  global.document = { getElementById: id => id === 'local-draft-panel' ? panel : null };
+  find(parts().tree, LocalKnowledgePanel).props.onInventory(['policy-a']);
+  find(parts().tree, LocalKnowledgePanel).props.setActive(true);
+  const action = parts().list.renderDraftEvidenceAction;
+  assert.equal(action('first-evidence'), null);
+  action('reply-first-evidence').props.onClick();
+  action('reply-first-evidence').props.onClick();
+  action('reply-second-evidence').props.onClick();
+  assert.deepEqual(find(parts().tree, LocalDraftPanel).props.selected, ['first-evidence', 'second-evidence']);
+  assert.equal(panel.open && focused, true);
+  assert.equal(requests.length, 0);
   await parts().input.onSendMessage('Create an XLSX comparison.');
   assert.equal(requests.length, 0);
   button(parts().tree, 'Start workflow').onClick();
@@ -79,6 +114,143 @@ test('chat sends draft intent with the selected conversation evidence and restor
   await new Promise(setImmediate);
   assert.equal(parts().list.messages[0].id, 'draft-reply');
 });
+
+test('stale selected draft evidence blocks only dependent submissions and never falls back silently', async t => {
+  localHarness(t);
+  localKnowledgeAvailable = true;
+  t.after(() => { localKnowledgeAvailable = false; });
+  button(parts().tree, 'Open Chat History').onClick();
+  const saved = evidencePair('source-turn');
+  parts().sidebar.onSelectSession({ id: 'server-session', title: 'Conversation', messages: saved });
+  find(parts().tree, LocalDraftPanel).props.onSelection(['source-turn']);
+  assert.equal(parts().input.canSubmitMessage('Create a DOCX report.'), true);
+  await parts().input.onSendMessage('Create a DOCX report.');
+  assert.equal(button(parts().tree, 'Start workflow').disabled, false);
+  historyImpl = async () => ({ id: 'server-session', title: 'Conversation', messages: [
+    saved[0], { ...saved[1], withheld: true, localKnowledge: { state: 'unavailable', citations: [] } },
+  ] });
+  find(parts().tree, LocalKnowledgePanel).props.onRevision();
+  assert.equal(parts().list.renderDraftEvidenceAction('reply-source-turn'), null);
+  assert.equal(button(parts().tree, 'Start workflow').disabled, true);
+  button(parts().tree, 'Dismiss preview').onClick();
+  assert.equal(parts().input.canSubmitMessage('Create a DOCX report.'), false);
+  assert.equal(parts().input.canSubmitMessage('Hello'), true);
+  await parts().input.onSendMessage('Create a DOCX report.');
+  assert.equal(requests.length, 0);
+  await new Promise(setImmediate);
+  assert.deepEqual(find(parts().tree, LocalDraftPanel).props.selected, ['source-turn']);
+  parts().input.onClearSession();
+  assert.equal(parts().list.renderDraftEvidenceAction, undefined);
+});
+
+for (const phase of ['preview', 'submission']) {
+  test(`L31.2 reconciles a cross-session stale evidence rejection during ${phase}`, async t => {
+    const savedPreview = api.previewLocalWorkflow;
+    const savedDocument = global.document;
+    const view = localHarness(t);
+    t.after(() => {
+      api.previewLocalWorkflow = savedPreview;
+      global.document = savedDocument;
+    });
+    button(view.tree, 'Open Chat History').onClick();
+    const [turn, reply] = evidencePair('old-turn');
+    parts().sidebar.onSelectSession({ id: 'server-session', title: 'Original', messages: [turn, reply] });
+    let focused = 0;
+    const panel = { open: false, querySelector: () => ({ focus: () => focused++ }) };
+    global.document = { getElementById: id => id === 'local-draft-panel' ? panel : null };
+    parts().list.renderDraftEvidenceAction(reply.id).props.onClick();
+    let historyReads = 0;
+    historyImpl = async () => {
+      historyReads++;
+      return { id: 'server-session', title: 'Original', messages: [turn,
+        { ...reply, content: '', withheld: true, localKnowledge: { state: 'unavailable', citations: [] } }] };
+    };
+    if (phase === 'preview') api.previewLocalWorkflow = async () => {
+      throw Object.assign(new Error('private server detail'), { status: 409, code: 'LOCAL_DRAFT_EVIDENCE' });
+    };
+    await parts().input.onSendMessage('Create a DOCX report.');
+    if (phase === 'submission') {
+      button(parts().tree, 'Start workflow').onClick();
+      assert.deepEqual(requests[0].payload.draft_turn_ids, ['old-turn']);
+      requests[0].callbacks.onError('private server detail', { status: 409, code: 'LOCAL_DRAFT_EVIDENCE' });
+      requests[0].resolve();
+    }
+    await new Promise(setImmediate);
+    assert.equal(historyReads, 1);
+    assert.equal(requests.length, phase === 'submission' ? 1 : 0);
+    let state = parts();
+    assert.match(JSON.stringify(state.tree), /server could not verify current evidence/);
+    assert.doesNotMatch(JSON.stringify(state.tree), /private server detail|Resend same attempt|Saved recovery information for this attempt/);
+    assert.equal(state.list.renderDraftEvidenceAction(reply.id), null);
+    assert.deepEqual(find(state.tree, LocalDraftPanel).props.selected, ['old-turn']);
+    button(state.tree, 'Review evidence in Drafts').onClick();
+    state = parts();
+    assert.equal(panel.open, true);
+    assert.equal(focused, 2);
+    assert.equal(state.input.canSubmitMessage('Create a DOCX report.'), false);
+    assert.equal(state.input.canSubmitMessage('Hello'), true);
+  });
+}
+
+test('L31.2 an old selection action and late evidence refresh cannot affect the newly opened conversation', async t => {
+  const view = localHarness(t);
+  button(view.tree, 'Open Chat History').onClick();
+  const original = evidencePair('old-turn');
+  parts().sidebar.onSelectSession({ id: 'server-session', title: 'Original', messages: original });
+  const lateSelection = parts().list.renderDraftEvidenceAction('reply-old-turn').props.onClick;
+  let finishRead;
+  historyImpl = () => new Promise(resolve => { finishRead = resolve; });
+  find(parts().tree, LocalKnowledgePanel).props.onRevision();
+  const fresh = evidencePair('new-turn');
+  parts().sidebar.onSelectSession({ id: 'new-session', title: 'New', messages: fresh });
+  lateSelection();
+  finishRead({ id: 'server-session', title: 'Original', messages: original });
+  await new Promise(setImmediate);
+  const state = parts();
+  assert.deepEqual(state.list.messages.map(message => message.id), ['new-turn', 'reply-new-turn']);
+  assert.deepEqual(find(state.tree, LocalDraftPanel).props.selected, []);
+  assert.equal(state.list.renderDraftEvidenceAction('reply-old-turn'), null);
+  assert.equal(requests.length, 0);
+});
+
+test('L31.2 a source notification arriving during preview refreshes history and blocks its stale token', async t => {
+  const savedPreview = api.previewLocalWorkflow;
+  t.after(() => { api.previewLocalWorkflow = savedPreview; });
+  const view = localHarness(t);
+  button(view.tree, 'Open Chat History').onClick();
+  const [turn, reply] = evidencePair('old-turn');
+  parts().sidebar.onSelectSession({ id: 'server-session', title: 'Original', messages: [turn, reply] });
+  find(parts().tree, LocalDraftPanel).props.onSelection([turn.id]);
+  let finishPreview;
+  api.previewLocalWorkflow = () => new Promise(resolve => { finishPreview = resolve; });
+  const pending = parts().input.onSendMessage('Create a DOCX report.');
+  let historyReads = 0;
+  historyImpl = async () => {
+    historyReads++;
+    return { id: 'server-session', title: 'Original', messages: [turn,
+      { ...reply, withheld: true, localKnowledge: { state: 'unavailable', citations: [] } }] };
+  };
+  find(parts().tree, LocalKnowledgePanel).props.onRevision();
+  assert.equal(historyReads, 0);
+  finishPreview(await defaultWorkflowPreview({ message: 'Create a DOCX report.' }));
+  await pending;
+  assert.equal(historyReads, 1);
+  assert.equal(button(parts().tree, 'Start workflow').disabled, true);
+  assert.equal(requests.length, 0);
+});
+
+test('L31.2 selecting answers in Chat enforces the shared five-turn limit', t => {
+  const previousDocument = global.document;
+  t.after(() => { global.document = previousDocument; });
+  global.document = { getElementById: () => null };
+  const view = localHarness(t);
+  button(view.tree, 'Open Chat History').onClick();
+  const ids = ['a', 'b', 'c', 'd', 'e', 'f'];
+  parts().sidebar.onSelectSession({ id: 'server-session', title: 'Original', messages: ids.flatMap(evidencePair) });
+  for (const id of ids) parts().list.renderDraftEvidenceAction(`reply-${id}`).props.onClick();
+  assert.deepEqual(find(parts().tree, LocalDraftPanel).props.selected, ids.slice(0, 5));
+  assert.equal(requests.length, 0);
+});
 test('a stale server preview requires renewed review of the same selected sources', async t => {
   localMode = localKnowledgeAvailable = true;
   let previews = 0;
@@ -95,6 +267,7 @@ test('a stale server preview requires renewed review of the same selected source
     api.previewLocalWorkflow = defaultWorkflowPreview;
   });
   const panel = find(setup().tree, LocalKnowledgePanel).props;
+  panel.onInventory(['policy-a', 'policy-b']);
   panel.setActive(true);
   panel.setSelection(['policy-a', 'policy-b']);
   await parts().input.onSendMessage('Compare requirements in these two policy documents.');
@@ -241,7 +414,7 @@ test('chat adds an uploaded file to the paused turn and continues only after con
   const file = { name: 'Limits.pdf' };
   clarification().upload(file);
   await new Promise(setImmediate);
-  assert.match(clarification().uploadError, /connection was lost/);
+  assert.match(clarification().uploadError, /could not be uploaded/);
   clarification().retryUpload();
   await new Promise(setImmediate);
   assert.equal(requests.length, 1);
@@ -290,6 +463,7 @@ test('local knowledge opt-in routes the question and displays only reconciled ev
   const view = setup();
   const panel = find(view.tree, LocalKnowledgePanel).props;
   assert.equal(panel.active, false);
+  panel.onInventory(['first-source', 'second-source']);
   panel.setActive(true);
   panel.setSelection([]);
   await parts().input.onSendMessage('What is the operating pressure?');
@@ -304,6 +478,60 @@ test('local knowledge opt-in routes the question and displays only reconciled ev
   localKnowledgeAvailable = false;
   await parts().input.onSendMessage('What about the compressor?');
   assert.equal(requests.length, 1);
+});
+
+test('asking from a registered source focuses the current composer without submitting', async t => {
+  localMode = localKnowledgeAvailable = true;
+  const oldDocument = global.document;
+  let focused = 0;
+  global.document = { ...oldDocument, getElementById: id => id === 'chat-input-textarea' ? { focus: () => { focused++; } } : null };
+  t.after(() => { localMode = localKnowledgeAvailable = false; global.document = oldDocument; });
+  find(setup().tree, LocalKnowledgePanel).props.onInventory(['manual']);
+  find(parts().tree, LocalKnowledgePanel).props.onAskSource('manual');
+  assert.equal(focused, 1);
+  assert.equal(requests.length, 0);
+  const selected = find(parts().tree, LocalKnowledgePanel).props;
+  assert.equal(selected.active, true);
+  assert.deepEqual(selected.selection, ['manual']);
+  const pending = parts().input.onSendMessage('What pressure is supported?');
+  assert.deepEqual(requests[0].payload.knowledge_source_ids, ['manual']);
+  requests[0].resolve();
+  await pending;
+  selected.onInventory([]);
+  const unavailable = parts();
+  assert.equal(unavailable.input.canSubmitMessage('What about pressure?'), false);
+  await unavailable.input.onSendMessage('What about pressure?');
+  assert.equal(requests.length, 1);
+  find(unavailable.tree, LocalKnowledgePanel).props.setActive(false);
+  assert.equal(parts().input.canSubmitMessage('General question'), true);
+});
+
+test('a source change withholds old evidence immediately and rejects a superseded history response', async t => {
+  localMode = localKnowledgeAvailable = true;
+  t.after(() => {
+    localMode = localKnowledgeAvailable = false;
+    historyImpl = async () => ({ id: 'server-session', title: 'Conversation', messages: [] });
+  });
+  const reads = [];
+  const initial = setup();
+  button(initial.tree, 'Open Chat History').onClick();
+  const message = { id: 'answer', role: 'assistant', content: 'Old source excerpt',
+    localKnowledge: { state: 'grounded', citations: [] } };
+  parts().sidebar.onSelectSession({ id: 'server-session', title: 'Conversation', messages: [message] });
+  historyImpl = () => new Promise(resolve => reads.push(resolve));
+  const change = find(parts().tree, LocalKnowledgePanel).props.onRevision;
+  change();
+  assert.equal(parts().list.messages[0].withheld, true);
+  assert.equal(parts().list.messages[0].content, '');
+  change();
+  reads[1]({ id: 'server-session', title: 'Conversation', messages: [{ ...message, content: '', withheld: true,
+    localKnowledge: { state: 'unavailable', citations: [] } }] });
+  await new Promise(setImmediate);
+  reads[0]({ id: 'server-session', title: 'Conversation', messages: [message] });
+  await new Promise(setImmediate);
+  assert.equal(parts().list.messages[0].withheld, true);
+  assert.equal(parts().list.messages[0].content, '');
+  assert.equal(requests.length, 0);
 });
 
 test('retry rebuilds the original source selection from history and blocks stale scopes', () => {
@@ -1054,6 +1282,69 @@ function snapshot(userId, state, attempt=1) {
     [user, {id:'reply-from-server', role:'assistant', content:'Cedar.', timestamp:''}] : [user] };
 }
 
+test('L30.1 local history failure removes provisional output and leaves the outcome unknown', async t => {
+  const view = localHarness(t);
+  const pending = view.input.onSendMessage('Remember Cedar.');
+  const request = requests[0];
+  request.callbacks.onAccepted();
+  request.callbacks.onDelta('Unconfirmed answer');
+  historyImpl = async () => { throw Object.assign(new Error('private diagnostic'), { status: 503 }); };
+  request.resolve();
+  await pending;
+  const result = parts();
+  const tree = JSON.stringify(result.tree);
+  assert.match(tree, /final outcome of this attempt is unconfirmed/);
+  assert.doesNotMatch(tree, /private diagnostic|Unconfirmed answer/);
+  assert.ok(result.list.messages.every(message => !message.localPreview));
+  assert.equal(requests.length, 1);
+});
+
+test('L30.1 local reconciliation shows the recorded attempt without substituting it for the interrupted attempt', async t => {
+  localHarness(t);
+  const messages = [];
+  const originalWorkbench = mocks['../../context/WorkbenchContext'].useWorkbench;
+  mocks['../../context/WorkbenchContext'].useWorkbench = () => ({
+    ...originalWorkbench(), addToast: (_kind, message) => messages.push(message),
+  });
+  t.after(() => { mocks['../../context/WorkbenchContext'].useWorkbench = originalWorkbench; });
+  const pending = parts().input.onSendMessage('Remember Cedar.');
+  const request = requests[0];
+  historyImpl = async () => snapshot(request.payload.turn_id, 'interrupted', 2);
+  request.resolve();
+  await pending;
+  assert.equal(parts().list.messages[0].localTurn.attempt, 2);
+  assert.equal(parts().list.messages[0].localTurn.state, 'interrupted');
+  assert.ok(messages.some(message => /newer attempt.*earlier attempt’s final outcome is unconfirmed/.test(message)));
+  assert.equal(requests.length, 1);
+});
+
+test('L30.1 an unauthorized reconciliation clears provisional activity and the conversation', async t => {
+  const view = localHarness(t);
+  global.sessionStorage = { removeItem() {} };
+  const pending = view.input.onSendMessage('Remember Cedar.');
+  const request = requests[0];
+  request.callbacks.onAccepted();
+  request.callbacks.onDelta('Unconfirmed answer');
+  historyImpl = async () => { throw Object.assign(new Error('private diagnostic'), { status: 401 }); };
+  request.resolve();
+  await pending;
+  assert.deepEqual(parts().list.messages, []);
+  assert.equal(slots[3], '');
+  assert.equal(requests.length, 1);
+});
+
+test('L30.1 stopping reception preserves the last reported approval state', async () => {
+  const view = setup();
+  const pending = view.input.onSendMessage('Work');
+  requests[0].callbacks.onApprovalRequired({ task_id: 't', approval_id: 'a', step_id: 's', tool_name: 'synthetic' });
+  parts().input.onStopStream();
+  requests[0].callbacks.onTaskStatus('task_completed', 't');
+  requests[0].resolve();
+  await pending;
+  assert.equal(parts().list.messages[1].clientInterrupted, true);
+  assert.equal(parts().list.messages[1].workflowStatus, 'awaiting_approval');
+});
+
 test('a local tool can start a new conversation when Ollama is unavailable', async t => {
   localHarness(t);
   localOffline = true;
@@ -1102,21 +1393,33 @@ test('local calculator preview reconciles to server tool history after disconnec
   const pending = view.input.onSendMessage('What is 25 + 17?');
   const request = requests[0];
   request.callbacks.onAccepted();
+  request.callbacks.onAccepted();
+  request.callbacks.onAgentStatus('planning');
   request.callbacks.onAgentStatus('planning');
   assert.equal(parts().list.messages.at(-1).localAgentStatus, 'planning');
   request.callbacks.onAgentStatus('tool_selected');
+  request.callbacks.onAgentStatus('unrecognized-private-stage');
   request.callbacks.onToolEvent({type:'tool_start', tool:'calculator'});
   request.callbacks.onToolEvent({type:'tool_result', tool:'calculator', success:true});
   assert.equal(parts().list.messages.at(-1).localAgentStatus, 'tool_selected');
   assert.equal(parts().list.messages.at(-1).toolEvents.length, 2);
-  historyImpl = async () => {
-    const saved = snapshot(request.payload.turn_id, 'completed');
-    saved.messages[1].content = '**Result: 42**';
-    saved.messages[1].toolEvents = [{type:'tool_result', tool:'calculator', success:true}];
-    return saved;
-  };
+  assert.deepEqual(parts().list.messages.at(-1).localActivity.map(item => item.stage), ['accepted', 'planning', 'tool_selected']);
+  let resolveHistory;
+  historyImpl = () => new Promise(resolve => {
+    resolveHistory = () => {
+      const saved = snapshot(request.payload.turn_id, 'completed');
+      saved.messages[1].content = '**Result: 42**';
+      saved.messages[1].toolEvents = [{type:'tool_result', tool:'calculator', success:true}];
+      resolve(saved);
+    };
+  });
   request.callbacks.onError('Connection interrupted');
   request.resolve();
+  await new Promise(setImmediate);
+  assert.equal(parts().list.messages.at(-1).checkingLocalOutcome, true);
+  assert.equal(parts().list.messages.at(-1).isStreaming, false);
+  assert.equal(parts().list.messages.at(-1).content, '');
+  resolveHistory();
   await pending;
   const answer = parts().list.messages.at(-1);
   assert.equal(answer.id, 'reply-from-server');

@@ -37,6 +37,7 @@ from time import monotonic as _file_workflow_clock
 import uuid
 from typing import AsyncGenerator, List, Optional
 
+import anyio
 from fastapi import APIRouter, Depends, Form, HTTPException, Request, Response, UploadFile, File
 from fastapi.responses import StreamingResponse as _StreamingResponse
 from pydantic import BaseModel, Field
@@ -59,6 +60,7 @@ from backend.auth.models import Permission, User, resolve_user_clearance
 from backend.agent.engine import InvalidModelToolRequest
 from backend.agent.numeric_receipts import arithmetic_expression as _arithmetic_expression
 from backend.agent.numeric_receipts import numeric_request_steps, requires_prior_numeric_receipt, resolve_numeric_followup
+from backend.models.ollama_provider import MODEL_TIMEOUT_MESSAGE
 from backend.multimodal.context import (
     IMAGE_REATTACH_MESSAGE, TEXT_REATTACH_MESSAGE, requires_reattachment, requires_text_reattachment,
 )
@@ -83,13 +85,41 @@ logger = logging.getLogger(__name__)
 
 class StreamingResponse(_StreamingResponse):
     """Close generators before request authorization context is released."""
+
+    async def __call__(self, scope, receive, send):
+        version = tuple(map(int, scope.get("asgi", {}).get("spec_version", "2.0").split(".")))
+        if version < (2, 4):
+            return await super().__call__(scope, receive, send)
+
+        # Starlette uses send errors for ASGI 2.4+. An idle model may never send
+        # another frame while the disconnected request is still being handled.
+        send_error = None
+        async with anyio.create_task_group() as group:
+            async def deliver():
+                nonlocal send_error
+                try:
+                    await self.stream_response(send)
+                except OSError as exc:
+                    send_error = exc
+                finally:
+                    group.cancel_scope.cancel()
+
+            group.start_soon(deliver)
+            await self.listen_for_disconnect(receive)
+            group.cancel_scope.cancel()
+        if send_error is not None:
+            raise ClientDisconnect() from send_error
+        if self.background is not None:
+            await self.background()
+
     async def stream_response(self, send):
         try:
             await super().stream_response(send)
         finally:
             close = getattr(self.body_iterator, 'aclose', None)
             if close is not None:
-                await close()
+                with anyio.CancelScope(shield=True):
+                    await close()
 
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
@@ -461,7 +491,8 @@ async def chat(
         logger.error("Chat generation failed")
         safe_errors = {"Selected model is unavailable", "Model request timed out", "Model provider unavailable", "Invalid model response", "Incomplete model response", "Model response interrupted"}
         detail = str(exc) if str(exc) in safe_errors else "Chat generation unavailable"
-        raise HTTPException(status_code=503, detail=detail) from None
+        headers = {"X-Error-Code": "MODEL_TIMEOUT"} if str(exc) == MODEL_TIMEOUT_MESSAGE else None
+        raise HTTPException(status_code=503, detail=detail, headers=headers) from None
 
     source_refs = _sources_to_refs(sources)
     try:
@@ -1198,7 +1229,8 @@ async def _stream_sse(
         logger.error("stream error | session=%s: %s", session_id, exc)
         safe_provider_errors = {"Selected model is unavailable", "Model request timed out", "Model provider unavailable", "Invalid model response", "Incomplete model response", "Model response interrupted"}
         message = str(exc) if str(exc) in safe_provider_errors else "Operation unavailable"
-        error_chunk = StreamChunk(type="error", content=message, error_code="OPERATION_UNAVAILABLE")
+        error_code = "MODEL_TIMEOUT" if str(exc) == MODEL_TIMEOUT_MESSAGE else "OPERATION_UNAVAILABLE"
+        error_chunk = StreamChunk(type="error", content=message, error_code=error_code)
         yield f"data: {error_chunk.model_dump_json()}\n\n"
 
     except Exception as exc:
@@ -1212,6 +1244,8 @@ async def _stream_sse(
 # ---------------------------------------------------------------------------
 
 def _tool_stream_error(exc: RuntimeError) -> StreamChunk:
+    if str(exc) == MODEL_TIMEOUT_MESSAGE:
+        return StreamChunk(type="error", content=MODEL_TIMEOUT_MESSAGE, error_code="MODEL_TIMEOUT")
     if isinstance(exc, InvalidModelToolRequest):
         return StreamChunk(type="error", content="The model returned an invalid tool request.",
                            error_code="INVALID_TOOL_REQUEST")
@@ -1817,7 +1851,10 @@ async def _stream_sse_with_planning(
 
     except RuntimeError as exc:
         logger.error("planning stream error | session=%s: %s", session_id, exc)
-        error_chunk = StreamChunk(type="error", content="Operation unavailable", error_code="OPERATION_UNAVAILABLE")
+        if str(exc) == MODEL_TIMEOUT_MESSAGE:
+            error_chunk = StreamChunk(type="error", content=MODEL_TIMEOUT_MESSAGE, error_code="MODEL_TIMEOUT")
+        else:
+            error_chunk = StreamChunk(type="error", content="Operation unavailable", error_code="OPERATION_UNAVAILABLE")
         yield f"data: {error_chunk.model_dump_json()}\n\n"
 
     except Exception as exc:

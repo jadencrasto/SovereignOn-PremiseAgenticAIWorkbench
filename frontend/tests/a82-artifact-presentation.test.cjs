@@ -17,7 +17,8 @@ test('artifact viewer independently withholds preview and download controls', ()
   mod.paths = Module._nodeModulePaths(path.dirname(filename));
   const original = mod.require.bind(mod);
   mod.require = name => name === '../../context/WorkbenchContext'
-    ? { useWorkbench: () => ({ addToast() {} }) } : original(name);
+    ? { useWorkbench: () => ({ addToast() {} }) }
+    : name === '../../api/client' ? { sessionFetch: (...args) => fetch(...args) } : original(name);
   mod._compile(output, filename);
   const html = renderToStaticMarkup(React.createElement(mod.exports.ArtifactViewer));
   assert.match(html, /preview and download are blocked/i);

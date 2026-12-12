@@ -4,12 +4,13 @@
  * Security Diagnostics API client.
  */
 
+import { sessionFetch } from './client';
 import type { SecurityStatusResponse } from '../types';
 
 const BASE_URL = '/api/security';
 
 export async function fetchSecurityStatusApi(): Promise<SecurityStatusResponse> {
-  const resp = await fetch(`${BASE_URL}/status`, {
+  const resp = await sessionFetch(`${BASE_URL}/status`, {
     headers: { 'X-Requested-With': 'XMLHttpRequest' },
   });
 
@@ -22,7 +23,7 @@ export async function fetchSecurityStatusApi(): Promise<SecurityStatusResponse> 
 
 export async function runSecurityScanApi(): Promise<SecurityStatusResponse> {
   try {
-    const resp = await fetch(`${BASE_URL}/scan`, {
+    const resp = await sessionFetch(`${BASE_URL}/scan`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',

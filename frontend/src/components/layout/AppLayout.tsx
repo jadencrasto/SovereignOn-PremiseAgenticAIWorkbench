@@ -22,10 +22,9 @@ import { AuditDashboard } from '../audit/AuditDashboard';
 import { SystemHealth } from '../health/SystemHealth';
 import { SecurityDiagnostics } from '../security/SecurityDiagnostics';
 import { DemoScenarioLauncher } from '../demo/DemoScenarioLauncher';
-import { ArtifactViewer } from '../artifacts/ArtifactViewer';
+import { ReportWorkspace } from '../artifacts/ReportWorkspace';
 import { RolePortalView } from '../auth/RolePortalView';
 import { StatusBar } from './StatusBar';
-import { capabilityFor, describeCapability, localToolLabels, localToolReasons, permitsCapability, type CapabilityName } from '../../api/capabilities';
 import type { ActiveTab } from '../../types';
 import {
   Zap,
@@ -55,13 +54,23 @@ interface TabItem {
   group: 'operations' | 'knowledge' | 'system';
 }
 
+function ChatWorkspace({ visible }: { visible: boolean }) {
+  const [visited, setVisited] = useState(visible);
+  useEffect(() => {
+    if (!visible) return;
+    setVisited(true);
+    if (document.activeElement === document.body) document.getElementById('chat-input-textarea')?.focus();
+  }, [visible]);
+  if (!visible && !visited) return null;
+  return <div hidden={!visible} className={visible ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}><ChatView /></div>;
+}
+
 export const AppLayout: React.FC = () => {
   const { activeTab, setActiveTab, isBackendConnected, documents, selectedModel, capabilities, runProfile,
-    historyRetention } = useWorkbench();
+    historyRetention, isCheckingHealth } = useWorkbench();
   const local = (runProfile ?? capabilities?.run_profile) === 'local_dev';
   const visibleTab = local ? 'chat' : activeTab;
   const { user, isLoading } = useAuth();
-  const localTools = capabilities?.local_tools;
   const [isLoginOpen, setIsLoginOpen] = useState(false);
 
   // Check URL pathname on mount and on history changes (/admin, /manager, /user)
@@ -112,61 +121,61 @@ export const AppLayout: React.FC = () => {
   };
 
   return (
-    <div className="flex flex-col h-screen w-screen bg-[#f0f7ff] text-[#0f172a] overflow-hidden font-sans select-text">
+    <div className="flex h-dvh w-full min-h-0 flex-col bg-[#f0f7ff] text-[#0f172a] overflow-hidden font-sans select-text">
       <ToastContainer />
 
       {/* Top Header Bar */}
-      <header className="border-b border-slate-200 bg-white px-5 py-3 flex flex-col xl:flex-row xl:items-center justify-between gap-3 shrink-0 select-none shadow-sm z-20 font-sans">
+      <header className="border-b border-slate-200 bg-white px-3 py-1 flex flex-col gap-1 sm:px-4 shrink-0 select-none shadow-sm z-20 font-sans">
         {/* Top Row: Brand & Quick Role Route Switcher */}
-        <div className="flex items-center justify-between gap-4 shrink-0 flex-wrap">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5">
           <div className="flex items-center gap-3">
-            <div className="w-9 h-9 bg-blue-500 rounded-lg flex items-center justify-center text-white font-bold font-display text-lg shadow-sm">
+            <div className="w-8 h-8 shrink-0 bg-blue-500 rounded-lg flex items-center justify-center text-white font-bold font-display text-lg shadow-sm">
               S
             </div>
             <div>
               <div className="font-display font-semibold text-lg text-slate-800 tracking-tight leading-none">
                 Sovereign Dashboard
               </div>
-              <div className="text-[10px] text-slate-500 font-medium tracking-wide mt-1 uppercase">
-                {local ? 'Local development · Non-production · Text chat only' : 'On-premise workbench'}
+              <div className="text-[10px] text-slate-500 font-medium tracking-wide uppercase">
+                {local ? 'Local development · Non-production · Chat, Vision when ready, Local Knowledge, Workflows & Drafts' : 'On-premise workbench'}
               </div>
             </div>
           </div>
 
           {/* Quick Role View Direct Links (/admin, /manager, /user) */}
-          {!local && <div className="flex items-center gap-1.5 bg-slate-50 p-1.5 border border-slate-200 rounded-lg">
+          {!local && <nav aria-label="Role information links" className="flex items-center gap-1 bg-slate-50 p-1 border border-slate-200 rounded-lg">
             <span className="text-[10px] font-medium text-slate-500 px-1 uppercase">Roles:</span>
             <button
               onClick={() => handleNavigateToRole('/admin')}
               className="px-2.5 py-1 text-[11px] font-medium rounded-md bg-white text-slate-700 hover:bg-slate-100 border border-slate-200 transition-all shadow-sm"
-              title="View as Administrator (/admin)"
+              title="Open administrator role portal information"
             >
               👑 Admin
             </button>
             <button
               onClick={() => handleNavigateToRole('/manager')}
               className="px-2.5 py-1 text-[11px] font-medium rounded-md bg-white text-slate-700 hover:bg-slate-100 border border-slate-200 transition-all shadow-sm"
-              title="View as Operations Manager (/manager)"
+              title="Open operations manager role portal information"
             >
               🛠️ Manager
             </button>
             <button
               onClick={() => handleNavigateToRole('/user')}
               className="px-2.5 py-1 text-[11px] font-medium rounded-md bg-white text-slate-700 hover:bg-slate-100 border border-slate-200 transition-all shadow-sm"
-              title="View as Standard User (/user)"
+              title="Open standard user role portal information"
             >
               👤 User
             </button>
-          </div>}
+          </nav>}
 
           {/* Active Model Indicator Chip */}
-          <div className="flex items-center gap-2 px-3 py-1.5 bg-blue-50 border border-blue-100 rounded-full text-xs font-medium text-blue-700">
+          <div className="flex max-w-full min-w-0 items-center gap-2 px-2.5 py-1 bg-blue-50 border border-blue-100 rounded-full text-xs font-medium text-blue-700">
             <span className="text-blue-400">Model:</span>
-            <span>{selectedModel || 'QWEN2.5:7B'}</span>
+            <span className="truncate" title={selectedModel || 'QWEN2.5:7B'}>{selectedModel || 'QWEN2.5:7B'}</span>
           </div>
 
           {/* User Profile & Airgap Status */}
-          <div className="flex items-center gap-3">
+          <div className="ml-auto flex min-w-0 items-center gap-2">
             <div className="px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-full text-[10px] font-medium flex items-center gap-1.5 text-slate-600">
               <span className={`w-2 h-2 rounded-full ${isBackendConnected ? 'bg-emerald-500' : 'bg-rose-500'}`} />
               <span>{isBackendConnected ? 'Connected' : 'Offline'}</span>
@@ -177,13 +186,13 @@ export const AppLayout: React.FC = () => {
               className="px-3 py-1.5 bg-white border border-slate-200 hover:border-blue-300 hover:text-blue-600 rounded-full text-slate-700 font-medium text-xs flex items-center gap-1.5 transition-colors shadow-sm"
             >
               <UserIcon className="w-3.5 h-3.5 text-blue-500" />
-              <span>{user?.username ?? (local ? 'Sign In' : 'Operator')}</span>
+              <span>{user?.username ?? 'Sign In'}</span>
             </button>
           </div>
         </div>
 
         {/* Navigation Tabs Strip */}
-        <nav className="flex items-center flex-wrap gap-2 bg-slate-50 border border-slate-200 rounded-lg p-1.5">
+        <nav aria-label="Workbench modules" tabIndex={0} className="flex min-w-0 items-center gap-1 overflow-x-auto rounded-lg border border-slate-200 bg-slate-50 p-1 focus-visible:outline-2 focus-visible:outline-blue-600">
           {allTabs.filter(tab => !local || tab.id === 'chat').map((tab) => {
             const isActive = visibleTab === tab.id;
             const Icon = tab.icon;
@@ -192,7 +201,8 @@ export const AppLayout: React.FC = () => {
                 key={tab.id}
                 onClick={() => setActiveTab(tab.id)}
                 title={tab.label}
-                className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-all whitespace-nowrap ${
+                aria-current={isActive ? 'page' : undefined}
+                className={`flex shrink-0 items-center gap-1 px-2 py-1 text-xs font-medium rounded-md transition-all whitespace-nowrap ${
                   isActive
                     ? 'bg-white text-blue-600 shadow-sm border border-slate-200'
                     : 'text-slate-600 hover:text-blue-600 hover:bg-slate-100/50 border border-transparent'
@@ -210,55 +220,56 @@ export const AppLayout: React.FC = () => {
           })}
         </nav>
         {local && user && <LocalHistorySettings key={user.id} currentMode={historyRetention} />}
-        {local && user && <section className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-700"
-          aria-label="Local tool availability">
-          {localTools ? <>
-            {!localTools.enabled && <span>Local tools are unavailable in this session.</span>}
-            {Object.entries(localToolLabels).map(([name, label]) => {
-              const tool = localTools.tools[name as keyof typeof localToolLabels];
-              return <span key={name}>{label} · {localToolReasons[tool.reason]}
-                {tool.requires_approval && tool.reason !== 'approval_required' ? ' · approval required' : ''}</span>;
-            })}
-          </> : <span>Local tool availability is pending.</span>}
-        </section>}
       </header>
 
       {/* Main Full-Screen Native Studio Workspace */}
       <main className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden bg-[#f0f7ff]">
-        {visibleTab === 'demo' && <DemoScenarioLauncher />}
-        {visibleTab === 'chat' && !isLoading && user && <ChatView key={user.id} />}
-        {local && !isLoading && !user && <p className="m-6 text-sm text-slate-700">
-          Sign in as local_dev with the password printed in the backend terminal.
-          {historyRetention === 'durable' ? ' Saved conversations are available after sign-in.' :
-            historyRetention === 'disposable' ? ' Chat history lasts for this run.' : ''}
-        </p>}
-        {visibleTab === 'tasks' && <TaskHistoryView />}
-        {visibleTab === 'artifacts' && <CapabilityView name="artifact_access" allowed={<ArtifactViewer />} />}
-        {visibleTab === 'documents' && <CapabilityView name="document_rag" allowed={<DocumentsView />} />}
-        {visibleTab === 'graph' && <CompanyKnowledgeGraph />}
-        {visibleTab === 'models' && <ModelScanner />}
-        {visibleTab === 'tools' && <ToolsView />}
-        {visibleTab === 'roles' && <RolePortalView />}
-        {visibleTab === 'audit' && <AuditDashboard />}
-        {visibleTab === 'health' && <SystemHealth />}
-        {visibleTab === 'security' && <SecurityDiagnostics />}
-        {visibleTab === 'settings' && <SettingsView />}
+        {isLoading ? <p role="status" className="m-6 text-sm text-slate-700">Checking your session…</p>
+          : !user ? <div className="m-6 space-y-2 text-sm text-slate-700">
+            <p>{local ? 'Sign in as local_dev with the password printed in the backend terminal.' :
+              'Sign in to open the workbench.'}
+              {local && historyRetention === 'durable' ? ' Saved conversations are available after sign-in.' :
+                local && historyRetention === 'disposable' ? ' Chat history lasts for this run.' : ''}
+            </p>
+            <button type="button" onClick={() => setIsLoginOpen(true)} className="font-medium text-blue-700 underline">Sign In</button>
+          </div>
+          : <React.Fragment key={user.id}>
+            {local && <div className="max-h-[42dvh] shrink-0 overflow-auto border-b border-slate-200 bg-white">
+              <details id="models-runtime-panel">
+                <summary className="cursor-pointer px-5 py-2 text-sm font-medium text-slate-700 focus-visible:outline">Models and runtime</summary>
+                <ModelScanner compact />
+              </details>
+              <details id="local-tools-panel">
+                <summary className="cursor-pointer px-5 py-2 text-sm font-medium text-slate-700 focus-visible:outline">Local agent tools</summary>
+                <ToolsView local />
+              </details>
+              <details>
+                <summary className="cursor-pointer px-5 py-2 text-sm font-medium text-slate-700 focus-visible:outline">Runtime diagnostics</summary>
+                <SystemHealth compact />
+              </details>
+            </div>}
+            {visibleTab === 'demo' && <DemoScenarioLauncher />}
+            <ChatWorkspace key={local ? 'local' : 'standard'} visible={visibleTab === 'chat'} />
+            {visibleTab === 'tasks' && <TaskHistoryView />}
+            {visibleTab === 'artifacts' && <ReportWorkspace report={capabilities}
+              checking={isCheckingHealth}
+              canEdit={['dev', 'development'].includes(capabilities?.environment.toLowerCase() ?? '')} />}
+            {visibleTab === 'documents' && <DocumentsView />}
+            {visibleTab === 'graph' && <CompanyKnowledgeGraph />}
+            {visibleTab === 'models' && <ModelScanner />}
+            {visibleTab === 'tools' && <ToolsView />}
+            {visibleTab === 'roles' && <RolePortalView />}
+            {visibleTab === 'audit' && <AuditDashboard />}
+            {visibleTab === 'health' && <SystemHealth />}
+            {visibleTab === 'security' && <SecurityDiagnostics />}
+            {visibleTab === 'settings' && <SettingsView />}
+          </React.Fragment>}
       </main>
 
       {/* Persistent Bottom Status Telemetry Bar */}
-      <StatusBar />
+      {user && <StatusBar key={user.id} />}
 
       <LoginModal isOpen={isLoginOpen} onClose={() => setIsLoginOpen(false)} localDev={local} />
     </div>
   );
 };
-
-function CapabilityView({ name, allowed }: { name: CapabilityName; allowed: React.ReactNode }) {
-  const { capabilities, isCheckingHealth } = useWorkbench();
-  if (permitsCapability(capabilities, name)) return allowed;
-  const status = capabilityFor(capabilities, name, !isCheckingHealth);
-  return <section className="m-6 p-5 border rounded-xl bg-white text-slate-800">
-    <h2 className="font-semibold capitalize">{status.state}</h2>
-    <p className="mt-1 text-sm">{describeCapability(status)}</p>
-  </section>;
-}

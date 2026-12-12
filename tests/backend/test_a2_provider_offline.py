@@ -46,6 +46,7 @@ def provider(monkeypatch, response=None, error=None):
     monkeypatch.setattr('backend.models.ollama_provider.asyncio.timeout', no_clock)
     obj = OllamaProvider.__new__(OllamaProvider)
     obj._timeout = 5
+    obj._stream_idle_timeout = obj._stream_max_duration = 5
     obj._client = MagicMock()
     obj._client.post = AsyncMock(return_value=response, side_effect=error)
     obj._client.stream.return_value = response
@@ -128,6 +129,7 @@ def test_ollama_chat_request_and_fragmented_ndjson():
             adapter = OllamaProvider.__new__(OllamaProvider)
             adapter._client = client
             adapter._timeout = 1
+            adapter._stream_idle_timeout = adapter._stream_max_duration = 1
             assert (await adapter.chat(request())).content == 'Ready.'
             chunks = [chunk async for chunk in adapter.chat_stream(request())]
             assert [(chunk.delta, chunk.done) for chunk in chunks] == [('Ready.', False), ('', True)]

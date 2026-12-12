@@ -2,14 +2,17 @@ import React from 'react';
 import { useWorkbench } from '../../context/WorkbenchContext';
 import { Settings, ShieldCheck, Server, HardDrive, Cpu, RefreshCw, Eye } from 'lucide-react';
 import { Badge } from '../common/Badge';
+import { visibleModelId } from '../../api/capabilities';
 
 export const SettingsView: React.FC = () => {
   const {
     health,
+    capabilities,
     isCheckingHealth,
     refreshHealth,
     defaultModel,
     selectedModel,
+    setActiveTab,
     documents,
   } = useWorkbench();
 
@@ -77,23 +80,24 @@ export const SettingsView: React.FC = () => {
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">
             <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-1">
-              <div className="text-slate-500 font-medium">Ollama Runtime URL:</div>
-              <div className="text-slate-800 font-semibold">{health?.ollama_url || 'http://localhost:11434'}</div>
+              <div className="text-slate-500 font-medium">Ollama runtime</div>
+              <button type="button" className="font-medium text-blue-700 underline focus-visible:outline"
+                onClick={() => setActiveTab('models')}>Open Local Models</button>
             </div>
 
             <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-1">
               <div className="text-slate-500 font-medium">Configured Default Model:</div>
-              <div className="text-slate-800 font-semibold">{defaultModel}</div>
+              <div className="text-slate-800 font-semibold [overflow-wrap:anywhere]">{visibleModelId(defaultModel) ?? 'Status unknown'}</div>
             </div>
 
             <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-1">
               <div className="text-slate-500 font-medium">Current Session Model:</div>
-              <div className="text-blue-600 font-bold">{selectedModel}</div>
+              <div className="text-blue-600 font-bold [overflow-wrap:anywhere]">{visibleModelId(selectedModel) ?? 'No model selected'}</div>
             </div>
 
             <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-1">
               <div className="text-slate-500 font-medium">Embedding Model:</div>
-              <div className="text-purple-600 font-bold">nomic-embed-text (Ollama)</div>
+              <div className="text-purple-600 font-bold [overflow-wrap:anywhere]">{visibleModelId(capabilities?.models.embedding?.id) ?? 'No model reported'}</div>
             </div>
           </div>
         </div>
@@ -160,12 +164,12 @@ export const SettingsView: React.FC = () => {
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">
             <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-1">
               <div className="text-slate-500 font-medium">Vision Model:</div>
-              <div className="text-blue-600 font-bold">llava:7b (Ollama Local)</div>
+              <div className="text-blue-600 font-bold [overflow-wrap:anywhere]">{visibleModelId(capabilities?.models.vision?.id) ?? 'No model reported'}</div>
             </div>
 
             <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-1">
               <div className="text-slate-500 font-medium">Reasoning Model:</div>
-              <div className="text-emerald-600 font-bold">qwen2.5:7b (Ollama Local)</div>
+              <div className="text-emerald-600 font-bold [overflow-wrap:anywhere]">{visibleModelId(capabilities?.models.image_chat?.id) ?? 'No model reported'}</div>
             </div>
 
             <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-1">
@@ -189,9 +193,6 @@ export const SettingsView: React.FC = () => {
             </div>
           </div>
 
-          <p className="text-xs text-slate-500 leading-relaxed">
-            Architecture: Image → llava:7b (visual observation) → qwen2.5:7b (reasoning + tools + RAG) → answer
-          </p>
         </div>
 
         {/* Phase 6: Planning, Approval & Orchestration */}

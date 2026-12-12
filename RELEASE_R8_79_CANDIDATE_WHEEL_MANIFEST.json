@@ -1,0 +1,834 @@
+{
+  "approved_lock_digest": "ABSENT",
+  "artifacts": [
+    {
+      "active_target_requirements": [],
+      "artifact_path": "C:\\Users\\jason\\AppData\\Local\\pip\\cache\\http-v2\\8\\6\\1\\4\\a\\8614a6e8a4ad9aa5595a607eb8f7a0d8a8f7a7a34cff9540f443a21f.body",
+      "availability": "PRESENT_UNAPPROVED",
+      "deployment_approval": "ABSENT",
+      "distribution": "annotated-doc",
+      "expected_sha256": "571ac1dc6991c450b25a9c2d84a3705e2ae7a53467b5d111c24fa8baabbed320",
+      "matches_legacy_chroma_pin": false,
+      "observed_filename": "8614a6e8a4ad9aa5595a607eb8f7a0d8a8f7a7a34cff9540f443a21f.body",
+      "provides_extra": [],
+      "python_compatible": true,
+      "requires_dist": [],
+      "requires_python": ">=3.8",
+      "sha256": "571ac1dc6991c450b25a9c2d84a3705e2ae7a53467b5d111c24fa8baabbed320",
+      "source": "HTTP cache",
+      "version": "0.0.4",
+      "wheel_filename_status": "ORIGINAL_FILENAME_UNAVAILABLE",
+      "wheel_tags": [
+        "py3-none-any"
+      ],
+      "windows_amd64_compatible": true
+    },
+    {
+      "active_target_requirements": [],
+      "artifact_path": "C:\\Users\\jason\\Projects\\SovereignAI-Offline-Verification\\wheels\\annotated_types-0.7.0-py3-none-any.whl",
+      "availability": "PRESENT_UNAPPROVED",
+      "deployment_approval": "ABSENT",
+      "distribution": "annotated-types",
+      "expected_sha256": "1f02e8b43a8fbbc3f3e0d4f0f4bfc8131bcb4eebe8849b8e5c773f3a1c582a53",
+      "matches_legacy_chroma_pin": true,
+      "observed_filename": "annotated_types-0.7.0-py3-none-any.whl",
+      "provides_extra": [],
+      "python_compatible": true,
+      "requires_dist": [
+        "typing-extensions>=4.0.0; python_version < '3.9'"
+      ],
+      "requires_python": ">=3.8",
+      "sha256": "1f02e8b43a8fbbc3f3e0d4f0f4bfc8131bcb4eebe8849b8e5c773f3a1c582a53",
+      "source": "Chroma archive",
+      "version": "0.7.0",
+      "wheel_filename_status": "MATCHES_WHEEL_METADATA",
+      "wheel_tags": [
+        "py3-none-any"
+      ],
+      "windows_amd64_compatible": true
+    },
+    {
+      "active_target_requirements": [
+        "idna>=2.8"
+      ],
+      "artifact_path": "C:\\Users\\jason\\Projects\\SovereignAI-Offline-Verification\\wheels\\anyio-4.12.1-py3-none-any.whl",
+      "availability": "PRESENT_UNAPPROVED",
+      "deployment_approval": "ABSENT",
+      "distribution": "anyio",
+      "expected_sha256": "d405828884fc140aa80a3c667b8beed277f1dfedec42ba031bd6ac3db606ab6c",
+      "matches_legacy_chroma_pin": true,
+      "observed_filename": "anyio-4.12.1-py3-none-any.whl",
+      "provides_extra": [
+        "trio"
+      ],
+      "python_compatible": true,
+      "requires_dist": [
+        "exceptiongroup>=1.0.2; python_version < \"3.11\"",
+        "idna>=2.8",
+        "typing_extensions>=4.5; python_version < \"3.13\"",
+        "trio>=0.32.0; python_version >= \"3.10\" and extra == \"trio\"",
+        "trio>=0.31.0; python_version < \"3.10\" and extra == \"trio\""
+      ],
+      "requires_python": ">=3.9",
+      "sha256": "d405828884fc140aa80a3c667b8beed277f1dfedec42ba031bd6ac3db606ab6c",
+      "source": "Chroma archive",
+      "version": "4.12.1",
+      "wheel_filename_status": "MATCHES_WHEEL_METADATA",
+      "wheel_tags": [
+        "py3-none-any"
+      ],
+      "windows_amd64_compatible": true
+    },
+    {
+      "active_target_requirements": [
+        "argon2-cffi-bindings"
+      ],
+      "artifact_path": "C:\\Users\\jason\\AppData\\Local\\pip\\cache\\http-v2\\d\\0\\4\\d\\e\\d04de7522a71072cd4beb18043062b2e6b2fa4ba5bac9544461b5f25.body",
+      "availability": "PRESENT_UNAPPROVED",
+      "deployment_approval": "ABSENT",
+      "distribution": "argon2-cffi",
+      "expected_sha256": "fdc8b074db390fccb6eb4a3604ae7231f219aa669a2652e0f20e16ba513d5741",
+      "matches_legacy_chroma_pin": false,
+      "observed_filename": "d04de7522a71072cd4beb18043062b2e6b2fa4ba5bac9544461b5f25.body",
+      "provides_extra": [],
+      "python_compatible": true,
+      "requires_dist": [
+        "argon2-cffi-bindings"
+      ],
+      "requires_python": ">=3.8",
+      "sha256": "fdc8b074db390fccb6eb4a3604ae7231f219aa669a2652e0f20e16ba513d5741",
+      "source": "HTTP cache",
+      "version": "25.1.0",
+      "wheel_filename_status": "ORIGINAL_FILENAME_UNAVAILABLE",
+      "wheel_tags": [
+        "py3-none-any"
+      ],
+      "windows_amd64_compatible": true
+    },
+    {
+      "active_target_requirements": [
+        "cffi>=1.0.1; python_version < \"3.14\""
+      ],
+      "artifact_path": "C:\\Users\\jason\\AppData\\Local\\pip\\cache\\http-v2\\6\\9\\2\\9\\a\\6929a1fce04ba7b01525df75615e90eeb5afec5c25c20ff382eed369.body",
+      "availability": "PRESENT_UNAPPROVED",
+      "deployment_approval": "ABSENT",
+      "distribution": "argon2-cffi-bindings",
+      "expected_sha256": "a98cd7d17e9f7ce244c0803cad3c23a7d379c301ba618a5fa76a67d116618b98",
+      "matches_legacy_chroma_pin": false,
+      "observed_filename": "6929a1fce04ba7b01525df75615e90eeb5afec5c25c20ff382eed369.body",
+      "provides_extra": [],
+      "python_compatible": true,
+      "requires_dist": [
+        "cffi>=1.0.1; python_version < \"3.14\"",
+        "cffi>=2.0.0b1; python_version >= \"3.14\""
+      ],
+      "requires_python": ">=3.9",
+      "sha256": "a98cd7d17e9f7ce244c0803cad3c23a7d379c301ba618a5fa76a67d116618b98",
+      "source": "HTTP cache",
+      "version": "25.1.0",
+      "wheel_filename_status": "ORIGINAL_FILENAME_UNAVAILABLE",
+      "wheel_tags": [
+        "cp39-abi3-win_amd64"
+      ],
+      "windows_amd64_compatible": true
+    },
+    {
+      "active_target_requirements": [],
+      "artifact_path": "C:\\Users\\jason\\Projects\\SovereignAI-Offline-Verification\\wheels\\certifi-2025.10.5-py3-none-any.whl",
+      "availability": "PRESENT_UNAPPROVED",
+      "deployment_approval": "ABSENT",
+      "distribution": "certifi",
+      "expected_sha256": "0f212c2744a9bb6de0c56639a6f68afe01ecd92d91f14ae897c4fe7bbeeef0de",
+      "matches_legacy_chroma_pin": true,
+      "observed_filename": "certifi-2025.10.5-py3-none-any.whl",
+      "provides_extra": [],
+      "python_compatible": true,
+      "requires_dist": [],
+      "requires_python": ">=3.7",
+      "sha256": "0f212c2744a9bb6de0c56639a6f68afe01ecd92d91f14ae897c4fe7bbeeef0de",
+      "source": "Chroma archive",
+      "version": "2025.10.5",
+      "wheel_filename_status": "MATCHES_WHEEL_METADATA",
+      "wheel_tags": [
+        "py3-none-any"
+      ],
+      "windows_amd64_compatible": true
+    },
+    {
+      "active_target_requirements": [
+        "pycparser; implementation_name != \"PyPy\""
+      ],
+      "artifact_path": "C:\\Users\\jason\\AppData\\Local\\pip\\cache\\http-v2\\5\\0\\0\\c\\1\\500c1ff48410da834e9c442f8e05f3373d829307fd09883d7660ea76.body",
+      "availability": "PRESENT_UNAPPROVED",
+      "deployment_approval": "ABSENT",
+      "distribution": "cffi",
+      "expected_sha256": "19f705ada2530c1167abacb171925dd886168931e0a7b78f5bffcae5c6b5be75",
+      "matches_legacy_chroma_pin": false,
+      "observed_filename": "500c1ff48410da834e9c442f8e05f3373d829307fd09883d7660ea76.body",
+      "provides_extra": [],
+      "python_compatible": true,
+      "requires_dist": [
+        "pycparser; implementation_name != \"PyPy\""
+      ],
+      "requires_python": ">=3.9",
+      "sha256": "19f705ada2530c1167abacb171925dd886168931e0a7b78f5bffcae5c6b5be75",
+      "source": "HTTP cache",
+      "version": "2.0.0",
+      "wheel_filename_status": "ORIGINAL_FILENAME_UNAVAILABLE",
+      "wheel_tags": [
+        "cp313-cp313-win_amd64"
+      ],
+      "windows_amd64_compatible": true
+    },
+    {
+      "active_target_requirements": [
+        "colorama; platform_system == \"Windows\""
+      ],
+      "artifact_path": "C:\\Users\\jason\\Projects\\SovereignAI-Offline-Verification\\wheels\\click-8.3.0-py3-none-any.whl",
+      "availability": "PRESENT_UNAPPROVED",
+      "deployment_approval": "ABSENT",
+      "distribution": "click",
+      "expected_sha256": "9b9f285302c6e3064f4330c05f05b81945b2a39544279343e6e7c5f27a9baddc",
+      "matches_legacy_chroma_pin": true,
+      "observed_filename": "click-8.3.0-py3-none-any.whl",
+      "provides_extra": [],
+      "python_compatible": true,
+      "requires_dist": [
+        "colorama; platform_system == 'Windows'"
+      ],
+      "requires_python": ">=3.10",
+      "sha256": "9b9f285302c6e3064f4330c05f05b81945b2a39544279343e6e7c5f27a9baddc",
+      "source": "Chroma archive",
+      "version": "8.3.0",
+      "wheel_filename_status": "MATCHES_WHEEL_METADATA",
+      "wheel_tags": [
+        "py3-none-any"
+      ],
+      "windows_amd64_compatible": true
+    },
+    {
+      "active_target_requirements": [],
+      "artifact_path": "C:\\Users\\jason\\Projects\\SovereignAI-Offline-Verification\\wheels\\colorama-0.4.6-py2.py3-none-any.whl",
+      "availability": "PRESENT_UNAPPROVED",
+      "deployment_approval": "ABSENT",
+      "distribution": "colorama",
+      "expected_sha256": "4f1d9991f5acc0ca119f9d443620b77f9d6b33703e51011c16baf57afb285fc6",
+      "matches_legacy_chroma_pin": true,
+      "observed_filename": "colorama-0.4.6-py2.py3-none-any.whl",
+      "provides_extra": [],
+      "python_compatible": true,
+      "requires_dist": [],
+      "requires_python": "!=3.0.*,!=3.1.*,!=3.2.*,!=3.3.*,!=3.4.*,!=3.5.*,!=3.6.*,>=2.7",
+      "sha256": "4f1d9991f5acc0ca119f9d443620b77f9d6b33703e51011c16baf57afb285fc6",
+      "source": "Chroma archive",
+      "version": "0.4.6",
+      "wheel_filename_status": "MATCHES_WHEEL_METADATA",
+      "wheel_tags": [
+        "py2-none-any",
+        "py3-none-any"
+      ],
+      "windows_amd64_compatible": true
+    },
+    {
+      "active_target_requirements": [
+        "annotated-doc>=0.0.2",
+        "pydantic>=2.7.0",
+        "starlette<1.0.0,>=0.40.0",
+        "typing-extensions>=4.8.0",
+        "typing-inspection>=0.4.2"
+      ],
+      "artifact_path": "C:\\Users\\jason\\AppData\\Local\\pip\\cache\\http-v2\\c\\3\\1\\5\\d\\c315dcf7566f6fa4905b8273b8768073eef76cfae2b546305f1b1389.body",
+      "availability": "PRESENT_UNAPPROVED",
+      "deployment_approval": "ABSENT",
+      "distribution": "fastapi",
+      "expected_sha256": "b4946880e48f462692b31c083be0432275cbfb6e2274566b1be91479cc1a84ec",
+      "matches_legacy_chroma_pin": false,
+      "observed_filename": "c315dcf7566f6fa4905b8273b8768073eef76cfae2b546305f1b1389.body",
+      "provides_extra": [
+        "all",
+        "standard",
+        "standard-no-fastapi-cloud-cli"
+      ],
+      "python_compatible": true,
+      "requires_dist": [
+        "starlette<1.0.0,>=0.40.0",
+        "pydantic>=2.7.0",
+        "typing-extensions>=4.8.0",
+        "typing-inspection>=0.4.2",
+        "annotated-doc>=0.0.2",
+        "fastapi-cli[standard]>=0.0.8; extra == \"standard\"",
+        "httpx<1.0.0,>=0.23.0; extra == \"standard\"",
+        "jinja2>=3.1.5; extra == \"standard\"",
+        "python-multipart>=0.0.18; extra == \"standard\"",
+        "email-validator>=2.0.0; extra == \"standard\"",
+        "uvicorn[standard]>=0.12.0; extra == \"standard\"",
+        "pydantic-settings>=2.0.0; extra == \"standard\"",
+        "pydantic-extra-types>=2.0.0; extra == \"standard\"",
+        "fastapi-cli[standard-no-fastapi-cloud-cli]>=0.0.8; extra == \"standard-no-fastapi-cloud-cli\"",
+        "httpx<1.0.0,>=0.23.0; extra == \"standard-no-fastapi-cloud-cli\"",
+        "jinja2>=3.1.5; extra == \"standard-no-fastapi-cloud-cli\"",
+        "python-multipart>=0.0.18; extra == \"standard-no-fastapi-cloud-cli\"",
+        "email-validator>=2.0.0; extra == \"standard-no-fastapi-cloud-cli\"",
+        "uvicorn[standard]>=0.12.0; extra == \"standard-no-fastapi-cloud-cli\"",
+        "pydantic-settings>=2.0.0; extra == \"standard-no-fastapi-cloud-cli\"",
+        "pydantic-extra-types>=2.0.0; extra == \"standard-no-fastapi-cloud-cli\"",
+        "fastapi-cli[standard]>=0.0.8; extra == \"all\"",
+        "httpx<1.0.0,>=0.23.0; extra == \"all\"",
+        "jinja2>=3.1.5; extra == \"all\"",
+        "python-multipart>=0.0.18; extra == \"all\"",
+        "itsdangerous>=1.1.0; extra == \"all\"",
+        "pyyaml>=5.3.1; extra == \"all\"",
+        "ujson>=5.8.0; extra == \"all\"",
+        "orjson>=3.9.3; extra == \"all\"",
+        "email-validator>=2.0.0; extra == \"all\"",
+        "uvicorn[standard]>=0.12.0; extra == \"all\"",
+        "pydantic-settings>=2.0.0; extra == \"all\"",
+        "pydantic-extra-types>=2.0.0; extra == \"all\""
+      ],
+      "requires_python": ">=3.10",
+      "sha256": "b4946880e48f462692b31c083be0432275cbfb6e2274566b1be91479cc1a84ec",
+      "source": "HTTP cache",
+      "version": "0.129.0",
+      "wheel_filename_status": "ORIGINAL_FILENAME_UNAVAILABLE",
+      "wheel_tags": [
+        "py3-none-any"
+      ],
+      "windows_amd64_compatible": true
+    },
+    {
+      "active_target_requirements": [],
+      "artifact_path": "C:\\Users\\jason\\Projects\\SovereignAI-Offline-Verification\\wheels\\h11-0.16.0-py3-none-any.whl",
+      "availability": "PRESENT_UNAPPROVED",
+      "deployment_approval": "ABSENT",
+      "distribution": "h11",
+      "expected_sha256": "63cf8bbe7522de3bf65932fda1d9c2772064ffb3dae62d55932da54b31cb6c86",
+      "matches_legacy_chroma_pin": true,
+      "observed_filename": "h11-0.16.0-py3-none-any.whl",
+      "provides_extra": [],
+      "python_compatible": true,
+      "requires_dist": [],
+      "requires_python": ">=3.8",
+      "sha256": "63cf8bbe7522de3bf65932fda1d9c2772064ffb3dae62d55932da54b31cb6c86",
+      "source": "Chroma archive",
+      "version": "0.16.0",
+      "wheel_filename_status": "MATCHES_WHEEL_METADATA",
+      "wheel_tags": [
+        "py3-none-any"
+      ],
+      "windows_amd64_compatible": true
+    },
+    {
+      "active_target_requirements": [
+        "certifi",
+        "h11>=0.16"
+      ],
+      "artifact_path": "C:\\Users\\jason\\Projects\\SovereignAI-Offline-Verification\\wheels\\httpcore-1.0.9-py3-none-any.whl",
+      "availability": "PRESENT_UNAPPROVED",
+      "deployment_approval": "ABSENT",
+      "distribution": "httpcore",
+      "expected_sha256": "2d400746a40668fc9dec9810239072b40b4484b640a8c38fd654a024c7a1bf55",
+      "matches_legacy_chroma_pin": true,
+      "observed_filename": "httpcore-1.0.9-py3-none-any.whl",
+      "provides_extra": [
+        "asyncio",
+        "http2",
+        "socks",
+        "trio"
+      ],
+      "python_compatible": true,
+      "requires_dist": [
+        "certifi",
+        "h11>=0.16",
+        "anyio<5.0,>=4.0; extra == 'asyncio'",
+        "h2<5,>=3; extra == 'http2'",
+        "socksio==1.*; extra == 'socks'",
+        "trio<1.0,>=0.22.0; extra == 'trio'"
+      ],
+      "requires_python": ">=3.8",
+      "sha256": "2d400746a40668fc9dec9810239072b40b4484b640a8c38fd654a024c7a1bf55",
+      "source": "Chroma archive",
+      "version": "1.0.9",
+      "wheel_filename_status": "MATCHES_WHEEL_METADATA",
+      "wheel_tags": [
+        "py3-none-any"
+      ],
+      "windows_amd64_compatible": true
+    },
+    {
+      "active_target_requirements": [
+        "anyio",
+        "certifi",
+        "httpcore==1.*",
+        "idna"
+      ],
+      "artifact_path": "C:\\Users\\jason\\Projects\\SovereignAI-Offline-Verification\\wheels\\httpx-0.28.1-py3-none-any.whl",
+      "availability": "PRESENT_UNAPPROVED",
+      "deployment_approval": "ABSENT",
+      "distribution": "httpx",
+      "expected_sha256": "d909fcccc110f8c7faf814ca82a9a4d816bc5a6dbfea25d6591d6985b8ba59ad",
+      "matches_legacy_chroma_pin": true,
+      "observed_filename": "httpx-0.28.1-py3-none-any.whl",
+      "provides_extra": [
+        "brotli",
+        "cli",
+        "http2",
+        "socks",
+        "zstd"
+      ],
+      "python_compatible": true,
+      "requires_dist": [
+        "anyio",
+        "certifi",
+        "httpcore==1.*",
+        "idna",
+        "brotli; (platform_python_implementation == 'CPython') and extra == 'brotli'",
+        "brotlicffi; (platform_python_implementation != 'CPython') and extra == 'brotli'",
+        "click==8.*; extra == 'cli'",
+        "pygments==2.*; extra == 'cli'",
+        "rich<14,>=10; extra == 'cli'",
+        "h2<5,>=3; extra == 'http2'",
+        "socksio==1.*; extra == 'socks'",
+        "zstandard>=0.18.0; extra == 'zstd'"
+      ],
+      "requires_python": ">=3.8",
+      "sha256": "d909fcccc110f8c7faf814ca82a9a4d816bc5a6dbfea25d6591d6985b8ba59ad",
+      "source": "Chroma archive",
+      "version": "0.28.1",
+      "wheel_filename_status": "MATCHES_WHEEL_METADATA",
+      "wheel_tags": [
+        "py3-none-any"
+      ],
+      "windows_amd64_compatible": true
+    },
+    {
+      "active_target_requirements": [],
+      "artifact_path": "C:\\Users\\jason\\Projects\\SovereignAI-Offline-Verification\\wheels\\idna-3.11-py3-none-any.whl",
+      "availability": "PRESENT_UNAPPROVED",
+      "deployment_approval": "ABSENT",
+      "distribution": "idna",
+      "expected_sha256": "771a87f49d9defaf64091e6e6fe9c18d4833f140bd19464795bc32d966ca37ea",
+      "matches_legacy_chroma_pin": true,
+      "observed_filename": "idna-3.11-py3-none-any.whl",
+      "provides_extra": [
+        "all"
+      ],
+      "python_compatible": true,
+      "requires_dist": [
+        "ruff >= 0.6.2 ; extra == \"all\"",
+        "mypy >= 1.11.2 ; extra == \"all\"",
+        "pytest >= 8.3.2 ; extra == \"all\"",
+        "flake8 >= 7.1.1 ; extra == \"all\""
+      ],
+      "requires_python": ">=3.8",
+      "sha256": "771a87f49d9defaf64091e6e6fe9c18d4833f140bd19464795bc32d966ca37ea",
+      "source": "Chroma archive",
+      "version": "3.11",
+      "wheel_filename_status": "MATCHES_WHEEL_METADATA",
+      "wheel_tags": [
+        "py3-none-any"
+      ],
+      "windows_amd64_compatible": true
+    },
+    {
+      "active_target_requirements": [],
+      "artifact_path": "C:\\Users\\jason\\AppData\\Local\\pip\\cache\\http-v2\\f\\e\\b\\b\\3\\febb3f4baa1e932bd4c408e5201aff694a4250bba77d4eae6554f924.body",
+      "availability": "PRESENT_UNAPPROVED",
+      "deployment_approval": "ABSENT",
+      "distribution": "psutil",
+      "expected_sha256": "eb7e81434c8d223ec4a219b5fc1c47d0417b12be7ea866e24fb5ad6e84b3d988",
+      "matches_legacy_chroma_pin": false,
+      "observed_filename": "febb3f4baa1e932bd4c408e5201aff694a4250bba77d4eae6554f924.body",
+      "provides_extra": [
+        "dev",
+        "test"
+      ],
+      "python_compatible": true,
+      "requires_dist": [
+        "psleak ; extra == 'dev'",
+        "pytest ; extra == 'dev'",
+        "pytest-instafail ; extra == 'dev'",
+        "pytest-xdist ; extra == 'dev'",
+        "setuptools ; extra == 'dev'",
+        "abi3audit ; extra == 'dev'",
+        "black ; extra == 'dev'",
+        "check-manifest ; extra == 'dev'",
+        "coverage ; extra == 'dev'",
+        "packaging ; extra == 'dev'",
+        "pylint ; extra == 'dev'",
+        "pyperf ; extra == 'dev'",
+        "pypinfo ; extra == 'dev'",
+        "pytest-cov ; extra == 'dev'",
+        "requests ; extra == 'dev'",
+        "rstcheck ; extra == 'dev'",
+        "ruff ; extra == 'dev'",
+        "sphinx ; extra == 'dev'",
+        "sphinx-rtd-theme ; extra == 'dev'",
+        "toml-sort ; extra == 'dev'",
+        "twine ; extra == 'dev'",
+        "validate-pyproject[all] ; extra == 'dev'",
+        "virtualenv ; extra == 'dev'",
+        "vulture ; extra == 'dev'",
+        "wheel ; extra == 'dev'",
+        "colorama ; (os_name == \"nt\") and extra == 'dev'",
+        "pyreadline3 ; (os_name == \"nt\") and extra == 'dev'",
+        "pywin32 ; (os_name == \"nt\" and implementation_name != \"pypy\") and extra == 'dev'",
+        "wheel ; (os_name == \"nt\" and implementation_name != \"pypy\") and extra == 'dev'",
+        "wmi ; (os_name == \"nt\" and implementation_name != \"pypy\") and extra == 'dev'",
+        "psleak ; extra == 'test'",
+        "pytest ; extra == 'test'",
+        "pytest-instafail ; extra == 'test'",
+        "pytest-xdist ; extra == 'test'",
+        "setuptools ; extra == 'test'",
+        "pywin32 ; (os_name == \"nt\" and implementation_name != \"pypy\") and extra == 'test'",
+        "wheel ; (os_name == \"nt\" and implementation_name != \"pypy\") and extra == 'test'",
+        "wmi ; (os_name == \"nt\" and implementation_name != \"pypy\") and extra == 'test'"
+      ],
+      "requires_python": ">=3.6",
+      "sha256": "eb7e81434c8d223ec4a219b5fc1c47d0417b12be7ea866e24fb5ad6e84b3d988",
+      "source": "HTTP cache",
+      "version": "7.2.2",
+      "wheel_filename_status": "ORIGINAL_FILENAME_UNAVAILABLE",
+      "wheel_tags": [
+        "cp37-abi3-win_amd64"
+      ],
+      "windows_amd64_compatible": true
+    },
+    {
+      "active_target_requirements": [],
+      "artifact_path": "C:\\Users\\jason\\AppData\\Local\\pip\\cache\\http-v2\\8\\4\\2\\1\\2\\84212a3b68a2985b8d1a208b4844d03b724f34daaeac9ba4de543839.body",
+      "availability": "PRESENT_UNAPPROVED",
+      "deployment_approval": "ABSENT",
+      "distribution": "pycparser",
+      "expected_sha256": "e5c6e8d3fbad53479cab09ac03729e0a9faf2bee3db8208a550daf5af81a5934",
+      "matches_legacy_chroma_pin": false,
+      "observed_filename": "84212a3b68a2985b8d1a208b4844d03b724f34daaeac9ba4de543839.body",
+      "provides_extra": [],
+      "python_compatible": true,
+      "requires_dist": [],
+      "requires_python": ">=3.8",
+      "sha256": "e5c6e8d3fbad53479cab09ac03729e0a9faf2bee3db8208a550daf5af81a5934",
+      "source": "HTTP cache",
+      "version": "2.23",
+      "wheel_filename_status": "ORIGINAL_FILENAME_UNAVAILABLE",
+      "wheel_tags": [
+        "py3-none-any"
+      ],
+      "windows_amd64_compatible": true
+    },
+    {
+      "active_target_requirements": [
+        "annotated-types>=0.6.0",
+        "pydantic-core==2.41.5",
+        "typing-extensions>=4.14.1",
+        "typing-inspection>=0.4.2"
+      ],
+      "artifact_path": "C:\\Users\\jason\\Projects\\SovereignAI-Offline-Verification\\wheels\\pydantic-2.12.5-py3-none-any.whl",
+      "availability": "PRESENT_UNAPPROVED",
+      "deployment_approval": "ABSENT",
+      "distribution": "pydantic",
+      "expected_sha256": "e561593fccf61e8a20fc46dfc2dfe075b8be7d0188df33f221ad1f0139180f9d",
+      "matches_legacy_chroma_pin": true,
+      "observed_filename": "pydantic-2.12.5-py3-none-any.whl",
+      "provides_extra": [
+        "email",
+        "timezone"
+      ],
+      "python_compatible": true,
+      "requires_dist": [
+        "annotated-types>=0.6.0",
+        "pydantic-core==2.41.5",
+        "typing-extensions>=4.14.1",
+        "typing-inspection>=0.4.2",
+        "email-validator>=2.0.0; extra == 'email'",
+        "tzdata; (python_version >= '3.9' and platform_system == 'Windows') and extra == 'timezone'"
+      ],
+      "requires_python": ">=3.9",
+      "sha256": "e561593fccf61e8a20fc46dfc2dfe075b8be7d0188df33f221ad1f0139180f9d",
+      "source": "Chroma archive",
+      "version": "2.12.5",
+      "wheel_filename_status": "MATCHES_WHEEL_METADATA",
+      "wheel_tags": [
+        "py3-none-any"
+      ],
+      "windows_amd64_compatible": true
+    },
+    {
+      "active_target_requirements": [
+        "typing-extensions>=4.14.1"
+      ],
+      "artifact_path": "C:\\Users\\jason\\Projects\\SovereignAI-Offline-Verification\\wheels\\pydantic_core-2.41.5-cp313-cp313-win_amd64.whl",
+      "availability": "PRESENT_UNAPPROVED",
+      "deployment_approval": "ABSENT",
+      "distribution": "pydantic-core",
+      "expected_sha256": "79ec52ec461e99e13791ec6508c722742ad745571f234ea6255bed38c6480f11",
+      "matches_legacy_chroma_pin": true,
+      "observed_filename": "pydantic_core-2.41.5-cp313-cp313-win_amd64.whl",
+      "provides_extra": [],
+      "python_compatible": true,
+      "requires_dist": [
+        "typing-extensions>=4.14.1"
+      ],
+      "requires_python": ">=3.9",
+      "sha256": "79ec52ec461e99e13791ec6508c722742ad745571f234ea6255bed38c6480f11",
+      "source": "Chroma archive",
+      "version": "2.41.5",
+      "wheel_filename_status": "MATCHES_WHEEL_METADATA",
+      "wheel_tags": [
+        "cp313-cp313-win_amd64"
+      ],
+      "windows_amd64_compatible": true
+    },
+    {
+      "active_target_requirements": [
+        "pydantic>=2.7.0",
+        "python-dotenv>=0.21.0",
+        "typing-inspection>=0.4.0"
+      ],
+      "artifact_path": "C:\\Users\\jason\\Projects\\SovereignAI-Offline-Verification\\wheels\\pydantic_settings-2.13.0-py3-none-any.whl",
+      "availability": "PRESENT_UNAPPROVED",
+      "deployment_approval": "ABSENT",
+      "distribution": "pydantic-settings",
+      "expected_sha256": "d67b576fff39cd086b595441bf9c75d4193ca9c0ed643b90360694d0f1240246",
+      "matches_legacy_chroma_pin": true,
+      "observed_filename": "pydantic_settings-2.13.0-py3-none-any.whl",
+      "provides_extra": [
+        "aws-secrets-manager",
+        "azure-key-vault",
+        "gcp-secret-manager",
+        "toml",
+        "yaml"
+      ],
+      "python_compatible": true,
+      "requires_dist": [
+        "pydantic>=2.7.0",
+        "python-dotenv>=0.21.0",
+        "typing-inspection>=0.4.0",
+        "boto3-stubs[secretsmanager]; extra == 'aws-secrets-manager'",
+        "boto3>=1.35.0; extra == 'aws-secrets-manager'",
+        "azure-identity>=1.16.0; extra == 'azure-key-vault'",
+        "azure-keyvault-secrets>=4.8.0; extra == 'azure-key-vault'",
+        "google-cloud-secret-manager>=2.23.1; extra == 'gcp-secret-manager'",
+        "tomli>=2.0.1; extra == 'toml'",
+        "pyyaml>=6.0.1; extra == 'yaml'"
+      ],
+      "requires_python": ">=3.10",
+      "sha256": "d67b576fff39cd086b595441bf9c75d4193ca9c0ed643b90360694d0f1240246",
+      "source": "Chroma archive",
+      "version": "2.13.0",
+      "wheel_filename_status": "MATCHES_WHEEL_METADATA",
+      "wheel_tags": [
+        "py3-none-any"
+      ],
+      "windows_amd64_compatible": true
+    },
+    {
+      "active_target_requirements": [],
+      "artifact_path": "C:\\Users\\jason\\Projects\\SovereignAI-Offline-Verification\\wheels\\python_dotenv-1.2.1-py3-none-any.whl",
+      "availability": "PRESENT_UNAPPROVED",
+      "deployment_approval": "ABSENT",
+      "distribution": "python-dotenv",
+      "expected_sha256": "b81ee9561e9ca4004139c6cbba3a238c32b03e4894671e181b671e8cb8425d61",
+      "matches_legacy_chroma_pin": true,
+      "observed_filename": "python_dotenv-1.2.1-py3-none-any.whl",
+      "provides_extra": [
+        "cli"
+      ],
+      "python_compatible": true,
+      "requires_dist": [
+        "click>=5.0; extra == \"cli\""
+      ],
+      "requires_python": ">=3.9",
+      "sha256": "b81ee9561e9ca4004139c6cbba3a238c32b03e4894671e181b671e8cb8425d61",
+      "source": "Chroma archive",
+      "version": "1.2.1",
+      "wheel_filename_status": "MATCHES_WHEEL_METADATA",
+      "wheel_tags": [
+        "py3-none-any"
+      ],
+      "windows_amd64_compatible": true
+    },
+    {
+      "active_target_requirements": [],
+      "artifact_path": "C:\\Users\\jason\\AppData\\Local\\pip\\cache\\http-v2\\4\\8\\c\\f\\a\\48cfa7f73a22d36fad3be59f5bd5b9402fb1c3cf41e9d103b5e1fa9b.body",
+      "availability": "PRESENT_UNAPPROVED",
+      "deployment_approval": "ABSENT",
+      "distribution": "python-multipart",
+      "expected_sha256": "2b2cd894c83d21bf49d702499531c7bafd057d730c201782048f7945d82de155",
+      "matches_legacy_chroma_pin": false,
+      "observed_filename": "48cfa7f73a22d36fad3be59f5bd5b9402fb1c3cf41e9d103b5e1fa9b.body",
+      "provides_extra": [],
+      "python_compatible": true,
+      "requires_dist": [],
+      "requires_python": ">=3.10",
+      "sha256": "2b2cd894c83d21bf49d702499531c7bafd057d730c201782048f7945d82de155",
+      "source": "HTTP cache",
+      "version": "0.0.22",
+      "wheel_filename_status": "ORIGINAL_FILENAME_UNAVAILABLE",
+      "wheel_tags": [
+        "py3-none-any"
+      ],
+      "windows_amd64_compatible": true
+    },
+    {
+      "active_target_requirements": [],
+      "artifact_path": "C:\\Users\\jason\\Projects\\SovereignAI-Offline-Verification\\wheels\\pyyaml-6.0.3-cp313-cp313-win_amd64.whl",
+      "availability": "PRESENT_UNAPPROVED",
+      "deployment_approval": "ABSENT",
+      "distribution": "pyyaml",
+      "expected_sha256": "79005a0d97d5ddabfeeea4cf676af11e647e41d81c9a7722a193022accdb6b7c",
+      "matches_legacy_chroma_pin": true,
+      "observed_filename": "pyyaml-6.0.3-cp313-cp313-win_amd64.whl",
+      "provides_extra": [],
+      "python_compatible": true,
+      "requires_dist": [],
+      "requires_python": ">=3.8",
+      "sha256": "79005a0d97d5ddabfeeea4cf676af11e647e41d81c9a7722a193022accdb6b7c",
+      "source": "Chroma archive",
+      "version": "6.0.3",
+      "wheel_filename_status": "MATCHES_WHEEL_METADATA",
+      "wheel_tags": [
+        "cp313-cp313-win_amd64"
+      ],
+      "windows_amd64_compatible": true
+    },
+    {
+      "active_target_requirements": [
+        "anyio<5,>=3.6.2"
+      ],
+      "artifact_path": "C:\\Users\\jason\\AppData\\Local\\pip\\cache\\http-v2\\8\\3\\5\\9\\5\\8359530b1b0f89f3cff3fd7e6548bf331785c70798c3a69ec6c65fa1.body",
+      "availability": "PRESENT_UNAPPROVED",
+      "deployment_approval": "ABSENT",
+      "distribution": "starlette",
+      "expected_sha256": "0029d43eb3d273bc4f83a08720b4912ea4b071087a3b48db01b7c839f7954d74",
+      "matches_legacy_chroma_pin": false,
+      "observed_filename": "8359530b1b0f89f3cff3fd7e6548bf331785c70798c3a69ec6c65fa1.body",
+      "provides_extra": [
+        "full"
+      ],
+      "python_compatible": true,
+      "requires_dist": [
+        "anyio<5,>=3.6.2",
+        "typing-extensions>=4.10.0; python_version < '3.13'",
+        "httpx<0.29.0,>=0.27.0; extra == 'full'",
+        "itsdangerous; extra == 'full'",
+        "jinja2; extra == 'full'",
+        "python-multipart>=0.0.18; extra == 'full'",
+        "pyyaml; extra == 'full'"
+      ],
+      "requires_python": ">=3.10",
+      "sha256": "0029d43eb3d273bc4f83a08720b4912ea4b071087a3b48db01b7c839f7954d74",
+      "source": "HTTP cache",
+      "version": "0.52.1",
+      "wheel_filename_status": "ORIGINAL_FILENAME_UNAVAILABLE",
+      "wheel_tags": [
+        "py3-none-any"
+      ],
+      "windows_amd64_compatible": true
+    },
+    {
+      "active_target_requirements": [],
+      "artifact_path": "C:\\Users\\jason\\Projects\\SovereignAI-Offline-Verification\\wheels\\typing_extensions-4.14.1-py3-none-any.whl",
+      "availability": "PRESENT_UNAPPROVED",
+      "deployment_approval": "ABSENT",
+      "distribution": "typing-extensions",
+      "expected_sha256": "d1e1e3b58374dc93031d6eda2420a48ea44a36c2b4766a4fdeb3710755731d76",
+      "matches_legacy_chroma_pin": true,
+      "observed_filename": "typing_extensions-4.14.1-py3-none-any.whl",
+      "provides_extra": [],
+      "python_compatible": true,
+      "requires_dist": [],
+      "requires_python": ">=3.9",
+      "sha256": "d1e1e3b58374dc93031d6eda2420a48ea44a36c2b4766a4fdeb3710755731d76",
+      "source": "Chroma archive",
+      "version": "4.14.1",
+      "wheel_filename_status": "MATCHES_WHEEL_METADATA",
+      "wheel_tags": [
+        "py3-none-any"
+      ],
+      "windows_amd64_compatible": true
+    },
+    {
+      "active_target_requirements": [
+        "typing-extensions>=4.12.0"
+      ],
+      "artifact_path": "C:\\Users\\jason\\Projects\\SovereignAI-Offline-Verification\\wheels\\typing_inspection-0.4.2-py3-none-any.whl",
+      "availability": "PRESENT_UNAPPROVED",
+      "deployment_approval": "ABSENT",
+      "distribution": "typing-inspection",
+      "expected_sha256": "4ed1cacbdc298c220f1bd249ed5287caa16f34d44ef4e9c3d0cbad5b521545e7",
+      "matches_legacy_chroma_pin": true,
+      "observed_filename": "typing_inspection-0.4.2-py3-none-any.whl",
+      "provides_extra": [],
+      "python_compatible": true,
+      "requires_dist": [
+        "typing-extensions>=4.12.0"
+      ],
+      "requires_python": ">=3.9",
+      "sha256": "4ed1cacbdc298c220f1bd249ed5287caa16f34d44ef4e9c3d0cbad5b521545e7",
+      "source": "Chroma archive",
+      "version": "0.4.2",
+      "wheel_filename_status": "MATCHES_WHEEL_METADATA",
+      "wheel_tags": [
+        "py3-none-any"
+      ],
+      "windows_amd64_compatible": true
+    },
+    {
+      "active_target_requirements": [
+        "click>=7.0",
+        "h11>=0.8"
+      ],
+      "artifact_path": "C:\\Users\\jason\\Projects\\SovereignAI-Offline-Verification\\wheels\\uvicorn-0.41.0-py3-none-any.whl",
+      "availability": "PRESENT_UNAPPROVED",
+      "deployment_approval": "ABSENT",
+      "distribution": "uvicorn",
+      "expected_sha256": "29e35b1d2c36a04b9e180d4007ede3bcb32a85fbdfd6c6aeb3f26839de088187",
+      "matches_legacy_chroma_pin": true,
+      "observed_filename": "uvicorn-0.41.0-py3-none-any.whl",
+      "provides_extra": [
+        "standard"
+      ],
+      "python_compatible": true,
+      "requires_dist": [
+        "click>=7.0",
+        "h11>=0.8",
+        "typing-extensions>=4.0; python_version < '3.11'",
+        "colorama>=0.4; (sys_platform == 'win32') and extra == 'standard'",
+        "httptools>=0.6.3; extra == 'standard'",
+        "python-dotenv>=0.13; extra == 'standard'",
+        "pyyaml>=5.1; extra == 'standard'",
+        "uvloop>=0.15.1; (sys_platform != 'win32' and (sys_platform != 'cygwin' and platform_python_implementation != 'PyPy')) and extra == 'standard'",
+        "watchfiles>=0.20; extra == 'standard'",
+        "websockets>=10.4; extra == 'standard'"
+      ],
+      "requires_python": ">=3.10",
+      "sha256": "29e35b1d2c36a04b9e180d4007ede3bcb32a85fbdfd6c6aeb3f26839de088187",
+      "source": "Chroma archive",
+      "version": "0.41.0",
+      "wheel_filename_status": "MATCHES_WHEEL_METADATA",
+      "wheel_tags": [
+        "py3-none-any"
+      ],
+      "windows_amd64_compatible": true
+    }
+  ],
+  "closure": {
+    "dependency_closure": "VERIFIED_FOR_TARGET",
+    "dependency_target_python": "3.13.7"
+  },
+  "deployment_approval": "ABSENT",
+  "purpose": "CANDIDATE_REVIEW_ONLY",
+  "target": {
+    "implementation_name": "cpython",
+    "implementation_version": "3.13.7",
+    "os_name": "nt",
+    "platform_machine": "AMD64",
+    "platform_python_implementation": "CPython",
+    "platform_release": "11",
+    "platform_system": "Windows",
+    "platform_version": "10.0.26100",
+    "python_full_version": "3.13.7",
+    "python_version": "3.13",
+    "sys_platform": "win32"
+  }
+}

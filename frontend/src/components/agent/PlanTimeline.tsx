@@ -25,6 +25,7 @@ interface PlanTimelineProps {
   taskId?: string;
   fileAnalysis?: boolean;
   ended?: boolean;
+  receptionInterrupted?: boolean;
 }
 
 const statusConfig: Record<string, {
@@ -41,6 +42,7 @@ const statusConfig: Record<string, {
   failed: { icon: XCircle, color: 'text-rose-500', label: 'Failed' },
   skipped: { icon: SkipForward, color: 'text-slate-400', label: 'Not Required' },
 };
+const unknownStep: (typeof statusConfig)[string] = { icon: Circle, color: 'text-slate-500', label: 'Status unknown' };
 
 export const PlanTimeline: React.FC<PlanTimelineProps> = ({
   objective,
@@ -48,6 +50,7 @@ export const PlanTimeline: React.FC<PlanTimelineProps> = ({
   taskId,
   fileAnalysis,
   ended,
+  receptionInterrupted,
 }) => {
   return (
     <div className="my-3 rounded-lg border border-slate-200 bg-white overflow-hidden shadow-sm font-sans">
@@ -65,9 +68,10 @@ export const PlanTimeline: React.FC<PlanTimelineProps> = ({
       {/* Steps */}
       <div className="px-4 py-2 space-y-0">
         {steps.map((step, idx) => {
-          const interrupted = fileAnalysis && ended && step.status === 'running';
-          const notRun = fileAnalysis && ended && step.status === 'pending';
-          const config = interrupted ? statusConfig.failed : statusConfig[step.status] || statusConfig.pending;
+          const interrupted = ended && step.status === 'running';
+          const notRun = fileAnalysis && ended && !receptionInterrupted && step.status === 'pending';
+          const unconfirmed = interrupted || ended && step.status === 'pending' && !notRun;
+          const config = unconfirmed ? unknownStep : Object.hasOwn(statusConfig, step.status) ? statusConfig[step.status] : unknownStep;
           const Icon = config.icon;
 
           return (
@@ -75,7 +79,7 @@ export const PlanTimeline: React.FC<PlanTimelineProps> = ({
               {/* Timeline connector */}
               <div className="flex flex-col items-center pt-0.5">
                 <Icon
-                  className={`w-4 h-4 ${config.color} ${config.animate ? 'animate-pulse' : ''} shrink-0`}
+                  className={`w-4 h-4 ${config.color} ${config.animate && !ended ? 'animate-pulse' : ''} shrink-0`}
                 />
                 {idx < steps.length - 1 && (
                   <div className="w-px h-full min-h-[16px] bg-slate-200 mt-1" />
@@ -104,6 +108,7 @@ export const PlanTimeline: React.FC<PlanTimelineProps> = ({
                   <span className={`text-[10px] font-mono ${config.color}`}>
                     {interrupted ? 'Interrupted' : notRun ? 'Not run' : config.label}
                   </span>
+                  {interrupted && <span className="text-xs text-slate-600">Step outcome unconfirmed</span>}
                 </div>
                 {fileAnalysis && step.status === 'completed' && step.summary && (
                   <p className="mt-1 break-words text-xs text-slate-700">{step.summary}</p>

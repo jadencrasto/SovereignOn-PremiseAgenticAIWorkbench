@@ -33,6 +33,11 @@ def multi_user_env(tmp_path: Path):
     """Setup an isolated backend app with enabled authentication and pre-seeded test users."""
     db_path = tmp_path / "tasks.db"
     settings = Settings(
+        _env_file=None,
+        conversation_memory_path=tmp_path / 'memory.json',
+        log_dir=tmp_path / 'logs',
+        tasks_dir=tmp_path / 'tasks',
+        local_chat_only=True,
         app_env="development",
         auth_enabled=True,
         tasks_db_path=db_path,
@@ -211,8 +216,8 @@ class TestTaskOwnershipAndIDOR:
         assert task_b.task_id in charlie_task_ids
         assert task_a.task_id not in charlie_task_ids
 
-    def test_administrator_can_view_and_cancel_any_task(self, multi_user_env):
-        """Administrators can view all tasks and cancel any user's task."""
+    def test_administrator_task_page_is_owner_scoped(self, multi_user_env):
+        """Administrators cannot inspect or cancel another owner's tasks on this surface."""
         tm: TaskManager = multi_user_env["task_manager"]
         client: TestClient = multi_user_env["client"]
 
@@ -228,28 +233,27 @@ class TestTaskOwnershipAndIDOR:
             f"/api/tasks/{task_a.task_id}",
             headers=multi_user_env["headers"]["admin"],
         )
-        assert resp_view.status_code == 200
-        assert resp_view.json()["task_id"] == task_a.task_id
+        assert resp_view.status_code == 404
 
-        # Admin lists all tasks -> sees Bob's task
+        # The administrator's task page is also owner-scoped.
         resp_list = client.get(
             "/api/tasks",
             headers=multi_user_env["headers"]["admin"],
         )
         assert resp_list.status_code == 200
         all_ids = [t["task_id"] for t in resp_list.json()["tasks"]]
-        assert task_a.task_id in all_ids
+        assert task_a.task_id not in all_ids
 
         # Admin cancels Bob's task
         resp_cancel = client.post(
             f"/api/tasks/{task_a.task_id}/cancel",
             headers=multi_user_env["headers"]["admin"],
         )
-        assert resp_cancel.status_code == 200
-        assert resp_cancel.json()["status"] == TaskStatus.CANCELLED
+        assert resp_cancel.status_code == 404
+        assert tm.get_task(task_a.task_id).status == TaskStatus.PENDING
 
     def test_legacy_null_owner_tasks_safe_handling(self, multi_user_env):
-        """Legacy tasks with user_id=NULL return 404 to regular users and are accessible to Admin."""
+        """Legacy tasks with user_id=NULL remain unavailable to every task-page caller."""
         tm: TaskManager = multi_user_env["task_manager"]
         client: TestClient = multi_user_env["client"]
 
@@ -275,13 +279,12 @@ class TestTaskOwnershipAndIDOR:
         )
         assert legacy_task.task_id not in [t["task_id"] for t in resp_list.json()["tasks"]]
 
-        # Administrator CAN view legacy task
+        # Administrator cannot view an unowned legacy task on this surface.
         resp_admin = client.get(
             f"/api/tasks/{legacy_task.task_id}",
             headers=multi_user_env["headers"]["admin"],
         )
-        assert resp_admin.status_code == 200
-        assert resp_admin.json()["task_id"] == legacy_task.task_id
+        assert resp_admin.status_code == 404
 
     def test_task_creation_stores_authenticated_user_id(self, tmp_path: Path):
         """TaskManager stores user_id and persists it across reloads."""

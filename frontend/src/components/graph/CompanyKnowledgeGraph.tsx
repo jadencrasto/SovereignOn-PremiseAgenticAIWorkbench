@@ -11,6 +11,7 @@
  * - Live Ingested ChromaDB Document Integration
  */
 
+import { sessionFetch } from '../../api/client';
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { useWorkbench } from '../../context/WorkbenchContext';
 import { useAuth } from '../../context/AuthContext';
@@ -82,6 +83,9 @@ interface GraphEdge {
 }
 
 interface GraphResponse {
+  builtin_graph: 'available';
+  graph_service: 'available' | 'unavailable';
+  document_enrichment: 'available' | 'blocked';
   user_role: string;
   effective_clearance: string;
   clearance_level: number;
@@ -94,7 +98,7 @@ interface GraphResponse {
 }
 
 export const CompanyKnowledgeGraph: React.FC = () => {
-  const { role: userAuthRole } = useAuth();
+  const { role: userAuthRole, user } = useAuth();
   const { setActiveTab, addToast, documents, refreshDocuments } = useWorkbench();
 
   // View Mode: 'graph' or 'database'
@@ -123,6 +127,7 @@ export const CompanyKnowledgeGraph: React.FC = () => {
 
   const canvasRef = useRef<HTMLDivElement>(null);
   const animFrameRef = useRef<number | null>(null);
+  const graphRequest = useRef<AbortController | null>(null);
   const nodesRef = useRef<GraphNode[]>([]);
   const edgesRef = useRef<GraphEdge[]>([]);
   const alphaRef = useRef<number>(1.0);
@@ -225,13 +230,22 @@ export const CompanyKnowledgeGraph: React.FC = () => {
 
   // Fetch Graph & Database Data
   const fetchGraph = async (clearance: string) => {
+    graphRequest.current?.abort();
+    const controller = new AbortController();
+    graphRequest.current = controller;
     setIsLoading(true);
+    setGraphMeta(null);
+    setNodes([]);
+    setEdges([]);
+    setSelectedNodeId(null);
     try {
-      const res = await fetch(`/api/knowledge-graph?clearance=${clearance}`, {
+      const res = await sessionFetch(`/api/knowledge-graph?clearance=${encodeURIComponent(clearance)}`, {
+        signal: controller.signal,
         headers: { 'X-Requested-With': 'XMLHttpRequest' },
       });
       if (res.ok) {
         const data: GraphResponse = await res.json();
+        if (controller.signal.aborted) return;
         setGraphMeta(data);
 
         // Center Coordinate Space
@@ -266,28 +280,23 @@ export const CompanyKnowledgeGraph: React.FC = () => {
         setEdges(data.edges);
         alphaRef.current = 1.0;
 
-        if (!selectedNodeId && initializedNodes.length > 0) {
+        if (initializedNodes.length > 0) {
           setSelectedNodeId(initializedNodes[0].id);
         }
       } else {
-        addToast('error', 'Failed to load graph data.');
+        if (!controller.signal.aborted) addToast('error', 'Knowledge graph service unavailable.');
       }
     } catch {
-      addToast('error', 'Error connecting to knowledge graph service.');
+      if (!controller.signal.aborted) addToast('error', 'Error connecting to knowledge graph service.');
     } finally {
-      setIsLoading(false);
+      if (!controller.signal.aborted) setIsLoading(false);
     }
   };
 
   useEffect(() => {
-    fetchGraph(selectedClearance);
-  }, [selectedClearance]);
-
-  useEffect(() => {
-    if (documents.length > 0) {
-      fetchGraph(selectedClearance);
-    }
-  }, [documents.length]);
+    void fetchGraph(selectedClearance);
+    return () => graphRequest.current?.abort();
+  }, [selectedClearance, documents.length, user]);
 
   // Smooth Force Simulation with Quick Alpha Cooling
   useEffect(() => {
@@ -693,6 +702,14 @@ export const CompanyKnowledgeGraph: React.FC = () => {
         </div>
       </div>
 
+      <div role="status" className="flex shrink-0 flex-wrap gap-x-5 gap-y-1 border-b border-slate-200 bg-white px-4 py-2 text-xs text-slate-700">
+        {isLoading ? 'Checking graph availability…' : graphMeta ? <>
+          {graphMeta.builtin_graph === 'available' && <span>Built-in graph available</span>}
+          {graphMeta.graph_service === 'unavailable' && <span>Graph service unavailable · Development fallback</span>}
+          <span>{graphMeta.document_enrichment === 'available' ? 'Document enrichment available' : 'Document enrichment blocked'}</span>
+        </> : <span>Graph service unavailable</span>}
+      </div>
+
       {/* 3. MAIN CONTENT: Switch between Graph View and RBAC Database View */}
       {viewMode === 'graph' ? (
         <div className="flex-1 flex overflow-hidden relative">
@@ -1082,7 +1099,7 @@ export const CompanyKnowledgeGraph: React.FC = () => {
                   <span>Enterprise Relational Database Matrix</span>
                 </h2>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Tabular view of demonstration plant units, assets, probes and failure modes, plus indexed documents.
+                  Tabular view of demonstration plant units, assets, probes and failure modes.
                 </p>
               </div>
               <div className="flex items-center gap-2 text-xs">

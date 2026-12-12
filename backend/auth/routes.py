@@ -16,6 +16,7 @@ Endpoints:
 from __future__ import annotations
 
 import logging
+import sqlite3
 import uuid
 from datetime import datetime, timezone
 from typing import List, Optional
@@ -37,6 +38,7 @@ from backend.auth.models import (
 )
 from backend.auth.security import (
     BruteForceProtector,
+    CredentialsChangedError,
     SessionManager,
     dummy_verify_password,
     hash_password,
@@ -88,6 +90,25 @@ class UpdateUserRequest(BaseModel):
 
 def _get_audit_logger(request: Request):
     return getattr(request.app.state, "audit_logger", None)
+
+
+def _clear_matching_session_cookie(request: Request, response: Response, raw_token: str | None) -> None:
+    cookie_name = session_cookie_name(request)
+    cookie_token = request.cookies.get(cookie_name)
+    if cookie_token and cookie_token != raw_token:
+        return
+    active_settings = getattr(request.app.state, "settings", settings)
+    cookie_secure = active_settings.auth_cookie_secure
+    if active_settings.app_env.lower() == "production" and request.url.scheme == "https":
+        cookie_secure = True
+    response.delete_cookie(
+        key=cookie_name,
+        path="/",
+        domain=active_settings.auth_cookie_domain,
+        httponly=True,
+        samesite=active_settings.auth_cookie_samesite.lower(),
+        secure=cookie_secure,
+    )
 
 
 def _log_auth_event(request: Request, event_type: str, user_id: Optional[str], username: str, role: Optional[str], success: bool, reason: Optional[str] = None):
@@ -154,15 +175,14 @@ async def login(
             detail="Invalid username or password",
         )
 
+    # The verified hash must still be current when the session is persisted.
+    try:
+        raw_token, session = session_mgr.create_session(user.id, expected_password_hash=user.password_hash)
+    except CredentialsChangedError:
+        raise HTTPException(status_code=401, detail="Invalid username or password") from None
+
     # Success — clear failed attempt count
     bf_protector.record_success(body.username)
-
-    # Update last login time
-    now_iso = datetime.now(timezone.utc).isoformat()
-    auth_store.update_user(user.id, last_login_at=now_iso)
-
-    # Create session
-    raw_token, session = session_mgr.create_session(user.id)
 
     # Set httpOnly SameSite cookie with configurable security settings
     active_settings = getattr(request.app.state, "settings", settings)
@@ -190,7 +210,7 @@ async def login(
         is_active=user.is_active,
         must_change_password=user.must_change_password,
         created_at=user.created_at,
-        last_login_at=now_iso,
+        last_login_at=session.created_at,
     )
 
     return LoginResponse(token=raw_token, user=user_public)
@@ -210,22 +230,7 @@ async def logout(
     if session_mgr and raw_token:
         session_mgr.revoke_session(raw_token)
 
-    cookie_name = session_cookie_name(request)
-    cookie_token = request.cookies.get(cookie_name)
-    if not cookie_token or cookie_token == raw_token:
-        active_settings = getattr(request.app.state, "settings", settings)
-        cookie_secure = active_settings.auth_cookie_secure
-        if active_settings.app_env.lower() == "production" and request.url.scheme == "https":
-            cookie_secure = True
-
-        response.delete_cookie(
-            key=cookie_name,
-            path="/",
-            domain=active_settings.auth_cookie_domain,
-            httponly=True,
-            samesite=active_settings.auth_cookie_samesite.lower(),
-            secure=cookie_secure,
-        )
+    _clear_matching_session_cookie(request, response, raw_token)
     _log_auth_event(request, "auth.logout", current_user.id, current_user.username, current_user.role, True)
     return {"message": "Successfully logged out"}
 
@@ -259,7 +264,9 @@ async def get_my_permissions(current_user: User = Depends(get_current_user)):
 async def change_password(
     body: ChangePasswordRequest,
     request: Request,
+    response: Response,
     current_user: User = Depends(get_current_user),
+    bearer: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
 ):
     """Change password for current user, clearing must_change_password flag."""
     auth_store: AuthStore = getattr(request.app.state, "auth_store", None)
@@ -273,10 +280,23 @@ async def change_password(
         )
 
     new_hash = hash_password(body.new_password)
-    auth_store.update_user(current_user.id, password_hash=new_hash, must_change_password=False)
+    try:
+        updated = auth_store.update_user(
+            current_user.id,
+            password_hash=new_hash,
+            must_change_password=False,
+            expected_password_hash=current_user.password_hash,
+        )
+    except sqlite3.Error:
+        logger.error("Could not commit password change and session revocation")
+        raise HTTPException(status_code=503, detail="Password change unavailable") from None
+    if not updated:
+        raise HTTPException(status_code=401, detail="Account credentials changed. Sign in again.")
 
+    raw_token, _ = request_session_credentials(request, bearer)
+    _clear_matching_session_cookie(request, response, raw_token)
     _log_auth_event(request, "auth.password_changed", current_user.id, current_user.username, current_user.role, True)
-    return {"message": "Password updated successfully"}
+    return {"message": "Password updated. Sign in again with your new password."}
 
 
 # ---------------------------------------------------------------------------
@@ -359,16 +379,27 @@ async def update_user(
     if not target:
         raise HTTPException(status_code=404, detail="User not found")
 
+    if body.password is not None and user_id == admin.id:
+        raise HTTPException(status_code=400, detail="Use Change Password to update your own password.")
+
     pwd_hash = hash_password(body.password) if body.password else None
     role_val = body.role.value if body.role else None
 
-    auth_store.update_user(
-        user_id,
-        role=role_val,
-        clearance=body.clearance,
-        is_active=body.is_active,
-        password_hash=pwd_hash,
-    )
+    try:
+        changed = auth_store.update_user(
+            user_id,
+            role=role_val,
+            clearance=body.clearance,
+            is_active=body.is_active,
+            password_hash=pwd_hash,
+        )
+    except sqlite3.Error:
+        if pwd_hash is None:
+            raise
+        logger.error("Could not commit password reset and session revocation")
+        raise HTTPException(status_code=503, detail="Password reset unavailable") from None
+    if pwd_hash is not None and not changed:
+        raise HTTPException(status_code=404, detail="User not found")
 
     updated = auth_store.get_user_by_id(user_id)
     _log_auth_event(request, "auth.user_updated", target.id, target.username, updated.role, True)

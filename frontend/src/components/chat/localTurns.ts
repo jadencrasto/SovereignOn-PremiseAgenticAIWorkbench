@@ -1,5 +1,20 @@
 import type { ChatMessage } from '../../types';
 
+export const MAX_DRAFT_EVIDENCE_TURNS = 5;
+
+export function draftEvidenceOptions(messages: ChatMessage[]) {
+  return messages.flatMap((reply, index) => {
+    const turn = messages[index - 1];
+    if (reply.role !== 'assistant' || reply.withheld || reply.localPreview || turn?.role !== 'user'
+        || turn.withheld || turn.localTurn?.state !== 'completed' || turn.localTurn.assistant_id !== reply.id) return [];
+    if (reply.localKnowledge && reply.localKnowledge.state !== 'unavailable') {
+      return [{ id: turn.id, messageId: reply.id, label: turn.content }];
+    }
+    const image = reply.localVisual && turn.attachments?.find(file => file.localAvailable === true);
+    return image ? [{ id: turn.id, messageId: reply.id, label: `Image analysis · ${image.filename}` }] : [];
+  }).reverse();
+}
+
 export interface LocalSubmission {
   session_id: string;
   turn_id: string;

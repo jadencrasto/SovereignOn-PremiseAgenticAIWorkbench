@@ -112,7 +112,7 @@ def test_lost_final_event_replays_completion_with_one_write(workbench, capsys, m
     run_offline(exercise())
 
 
-def test_disconnected_observer_cancel_and_concurrent_retry(workbench, capsys, monkeypatch):
+def test_disconnected_observer_interrupts_generation_and_concurrent_retry(workbench, capsys, monkeypatch):
     started = asyncio.Event()
     release = asyncio.Event()
     calls = []
@@ -136,19 +136,17 @@ def test_disconnected_observer_cancel_and_concurrent_retry(workbench, capsys, mo
             turn = await new_turn(browser)
             disconnected = asyncio.create_task(browser.post("/api/chat", json=turn))
             await asyncio.wait_for(started.wait(), 1)
-            disconnected.cancel()
-            await asyncio.gather(disconnected, return_exceptions=True)
             pending = (await browser.get(history_path(turn))).json()["messages"]
             assert len(pending) == 1 and pending[0]["turn"]["state"] == "running"
             assert not stopped
             assert (await browser.post("/api/chat", json=turn)).headers["X-Error-Code"] == "TURN_RUNNING"
             another = {**turn, "turn_id": str(uuid4())}
             assert (await browser.post("/api/chat", json=another)).status_code == 409
-            cancelled = await browser.post(cancel_path(turn))
-            assert cancelled.json()["state"] == "cancelled" and stopped == [1]
-            assert (await browser.post(cancel_path(turn))).json()["state"] == "cancelled"
-            assert (await browser.get(history_path(turn))).json()["messages"][0]["turn"]["state"] == "cancelled"
-            assert parse_events(await browser.post("/api/chat", json=turn))[0]["error_code"] == "TURN_CANCELLED"
+            disconnected.cancel()
+            await asyncio.gather(disconnected, return_exceptions=True)
+            assert stopped == [1]
+            assert (await browser.get(history_path(turn))).json()["messages"][0]["turn"]["state"] == "interrupted"
+            assert parse_events(await browser.post("/api/chat", json=turn))[0]["error_code"] == "TURN_INTERRUPTED"
 
             started.clear()
             retry = {**turn, "attempt": 2}

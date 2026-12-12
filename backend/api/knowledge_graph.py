@@ -26,7 +26,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
 from backend.auth.dependencies import require_permission
-from backend.auth.models import Permission, User
+from backend.auth.models import Permission, User, parse_clearance, resolve_user_clearance
 from backend.config import settings
 
 logger = logging.getLogger(__name__)
@@ -353,196 +353,132 @@ RAW_EDGES = [
 ]
 
 
-@router.get("", summary="Fetch company knowledge graph filtered by role authorization and dynamic documents")
-async def get_knowledge_graph(
-    request: Request,
-    clearance: Optional[str] = Query(None, description="Requested clearance level override: viewer, operator, admin"),
-    current_user: User = Depends(require_permission(Permission.VIEW_DATA)),
-):
-    """
-    Returns nodes and edges filtered according to user role authorization.
-    Delegates to KnowledgeGraphService (SQLite-backed) when available,
-    falling back to legacy hardcoded dataset.
-    Dynamically attaches indexed documents from the local ChromaDB / doc store.
-    """
-    current_role = current_user.role
-    user_level = ROLE_LEVELS.get(current_role, 1)
-
-    active_settings = getattr(request.app.state, "settings", settings)
-    auth_enabled = getattr(active_settings, "auth_enabled", True)
-    is_prod = getattr(active_settings, "app_env", "development").lower() in ("production", "prod")
-    allow_dev_override = getattr(active_settings, "auth_dev_override", False) or getattr(active_settings, "allow_dev_clearance_simulation", False)
-
-    # Clearance MUST derive from authenticated identity.
-    # Client-supplied clearance parameter can NEVER grant elevated privileges.
-    if clearance and clearance in ROLE_LEVELS:
-        req_level = ROLE_LEVELS[clearance]
-        if req_level > user_level:
-            if not is_prod and not auth_enabled and allow_dev_override:
-                # Explicit development/testing override ONLY
-                effective_role = clearance
-            else:
-                # Escalation attempt prevented: clamp to authenticated role
-                effective_role = current_role
-        else:
-            # Client requested down-scoped view (e.g. admin viewing as viewer/operator)
-            effective_role = clearance
-    else:
-        effective_role = current_role
-
-    effective_level = ROLE_LEVELS.get(effective_role, 1)
-
-    # --- Delegate to KnowledgeGraphService if available ---
-    graph_service = getattr(request.app.state, "graph_service", None)
-    from backend.security.provenance_foundation import document_content_allowed
-    if graph_service is not None and not document_content_allowed():
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                            detail='Knowledge graph content is temporarily unavailable.')
-    service_error: Optional[Exception] = None
-    if graph_service is not None:
-        try:
-            result = graph_service.get_full_graph(user_clearance=effective_role)
-            # Overwrite role/clearance metadata to match exact API contract
-            result["user_role"] = current_role
-            result["effective_clearance"] = effective_role
-            result["clearance_level"] = effective_level
-            return result
-        except Exception as exc:
-            logger.warning("KnowledgeGraphService query failed: %s", exc)
-            service_error = exc
-    else:
-        service_error = RuntimeError("KnowledgeGraphService is not initialized on application state")
-
-    # In production: disable silent fallback; audit and fail with controlled 503 error
-    if is_prod:
-        audit_logger = getattr(request.app.state, "audit_logger", None)
-        if audit_logger:
-            audit_logger.log(
-                event_type="knowledge_graph.failure",
-                action="get_knowledge_graph",
-                resource="/api/knowledge-graph",
-                success=False,
-                failure_reason=f"Knowledge graph service unavailable: {service_error}",
-                user_id=getattr(current_user, "id", None),
-                role=current_role,
-                request_id=request.headers.get("X-Request-ID"),
-                metadata={
-                    "error": str(service_error),
-                    "service_present": graph_service is not None,
-                },
-            )
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Knowledge graph service is temporarily unavailable in production.",
-        )
-
-    # In development/testing: check if legacy fallback is explicitly allowed
-    allow_legacy = getattr(active_settings, "allow_legacy_kg_fallback", True)
-    if not allow_legacy:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Knowledge graph service is temporarily unavailable.",
-        )
-    # 1. Base Nodes filtering
-    filtered_nodes: List[Dict[str, Any]] = []
-    hidden_node_count = 0
-
+def _builtin_graph(effective_level: int):
+    nodes = []
+    hidden = 0
     for node in RAW_NODES:
-        node_req_level = ROLE_LEVELS.get(node["clearance"], 1)
-        if effective_level >= node_req_level:
-            filtered_nodes.append(dict(node))
+        if effective_level >= ROLE_LEVELS[node["clearance"]]:
+            nodes.append(dict(node))
         else:
-            hidden_node_count += 1
-            # For viewer, show a redacted placeholder for classified nodes to demonstrate RBAC gating
-            if node["category"] == "classified" and effective_level < 3:
-                filtered_nodes.append({
+            hidden += 1
+            if node["category"] == "classified":
+                nodes.append({
                     "id": node["id"],
                     "label": f"[LOCKED: {node['clearance'].upper()} CLEARANCE REQUIRED]",
                     "category": "restricted_stub",
                     "clearance": node["clearance"],
-                    "description": "Classified asset. Elevated cryptographic authorization required to decrypt entity properties.",
+                    "description": "Classified asset. Higher clearance is required.",
                     "properties": {"access_status": "DENIED_RBAC_GATE"},
                 })
+    visible = {node["id"] for node in nodes}
+    edges = [edge for edge in RAW_EDGES if ROLE_LEVELS[edge["clearance"]] <= effective_level
+             and edge["source"] in visible and edge["target"] in visible]
+    return nodes, edges, hidden
 
-    # 2. Dynamic Ingested Documents from Local Document Service
-    dynamic_doc_edges: List[Dict[str, Any]] = []
+
+def _document_enrichment(state, effective_role, nodes):
+    from backend.security.provenance_foundation import document_content_allowed
+
+    service = getattr(state, "doc_service", None)
+    if service is None or not document_content_allowed():
+        return None
+    # The document service applies clearance, and the provenance policy must
+    # independently authorize each source for the current request. Do not read
+    # mixed SQLite graph records, whose legacy citations lack source revisions.
+    documents = service.list_documents(user_clearance=effective_role)
+    targets = {node["id"] for node in nodes if node["category"] != "restricted_stub"}
+    enriched_nodes, enriched_edges = [], []
+    for doc in documents:
+        if not document_content_allowed(doc.document_id):
+            continue
+        node_id = f"DOC_{doc.document_id}"
+        if node_id in targets:
+            continue
+        targets.add(node_id)
+        enriched_nodes.append({
+            "id": node_id,
+            "label": doc.filename,
+            "category": "document",
+            "clearance": effective_role,
+            "description": "Authorized indexed document reference",
+            "properties": {"filename": doc.filename, "file_type": doc.file_type,
+                           "chunks_indexed": str(doc.chunk_count)},
+        })
+        if "UNIT_LAB" in targets:
+            enriched_edges.append({
+                "source": node_id, "target": "UNIT_LAB",
+                "label": "INDEXED_REFERENCE_FOR", "clearance": effective_role,
+            })
+    return enriched_nodes, enriched_edges
+
+
+@router.get("", summary="Fetch the built-in graph and independently authorized document references")
+async def get_knowledge_graph(
+    request: Request,
+    clearance: Optional[str] = Query(None, description="Optional lower clearance for this view"),
+    current_user: User = Depends(require_permission(Permission.VIEW_DATA)),
+):
+    state = request.app.state
+    cfg = getattr(state, "settings", settings)
+    environment = cfg.app_env.lower()
+    principal_level = ROLE_LEVELS[resolve_user_clearance(current_user)]
+    requested = parse_clearance(clearance)
+    effective_level = min(principal_level, int(requested.value[1:])) if requested else principal_level
+    effective_role = next(role for role, level in ROLE_LEVELS.items() if level == effective_level)
+
+    graph_available = False
     try:
-        if document_content_allowed() and hasattr(request.app.state, "doc_service"):
-            indexed_docs = request.app.state.doc_service.list_documents(user_clearance=effective_role)
-            for doc in indexed_docs:
-                doc_node_id = f"DOC_{doc.document_id[:8]}"
-                doc_node = {
-                    "id": doc_node_id,
-                    "label": f"📄 {doc.filename}",
-                    "category": "document",
-                    "clearance": "viewer",
-                    "description": f"Live Ingested Sovereign Document ({doc.file_type.upper()}) stored in local ChromaDB with {doc.chunk_count} indexed chunks.",
-                    "properties": {
-                        "filename": doc.filename,
-                        "file_type": doc.file_type.upper(),
-                        "chunks_indexed": str(doc.chunk_count),
-                        "vector_store": "ChromaDB Local",
-                        "status": "READY_FOR_RAG",
-                    },
-                }
-                filtered_nodes.append(doc_node)
+        service = getattr(state, "graph_service", None)
+        graph_available = service is not None and service.topology_available() is True
+    except Exception:
+        logger.warning("Knowledge graph topology check failed")
+    if not graph_available and not (
+        environment in ("development", "dev") and getattr(cfg, "allow_legacy_kg_fallback", False)
+    ):
+        audit = getattr(state, "audit_logger", None)
+        if environment in ("production", "prod") and audit:
+            audit.log(event_type="knowledge_graph.failure", action="get_knowledge_graph",
+                      resource="/api/knowledge-graph", success=False,
+                      failure_reason="Knowledge graph topology unavailable",
+                      user_id=current_user.id, role=current_user.role)
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                            detail="Knowledge graph service is temporarily unavailable.")
 
-                # Dynamically link document to Central QA Lab and SOPs or relevant unit
-                fn_lower = doc.filename.lower()
-                target_link = "UNIT_LAB"
-                if "valve" in fn_lower or "mov" in fn_lower:
-                    target_link = "EQ_MOV4102B"
-                elif "flare" in fn_lower or "fkod" in fn_lower:
-                    target_link = "UNIT_FLARE"
-                elif "hydro" in fn_lower or "catalyst" in fn_lower:
-                    target_link = "UNIT_HC04"
-                elif "coker" in fn_lower or "compressor" in fn_lower:
-                    target_link = "UNIT_DCU03"
-                elif "spec" in fn_lower or "qa" in fn_lower or "sop" in fn_lower:
-                    target_link = "SOP_MRPL_QA"
+    nodes, edges, hidden = _builtin_graph(effective_level)
+    enrichment = None
+    if graph_available:
+        try:
+            enrichment = _document_enrichment(state, effective_role, nodes)
+        except Exception:
+            logger.warning("Knowledge graph document enrichment unavailable")
+    if enrichment is not None:
+        nodes.extend(enrichment[0])
+        edges.extend(enrichment[1])
 
-                dynamic_doc_edges.append({
-                    "source": doc_node_id,
-                    "target": target_link,
-                    "label": "INDEXED_REFERENCE_FOR",
-                    "clearance": "viewer",
-                })
-    except Exception as exc:
-        logger.warning("Could not fetch live documents for knowledge graph: %s", exc)
-
-    visible_node_ids = {n["id"] for n in filtered_nodes}
-
-    # 3. Filter edges
-    filtered_edges: List[Dict[str, Any]] = []
-    all_candidate_edges = RAW_EDGES + dynamic_doc_edges
-
-    for edge in all_candidate_edges:
-        edge_req_level = ROLE_LEVELS.get(edge["clearance"], 1)
-        if (
-            effective_level >= edge_req_level
-            and edge["source"] in visible_node_ids
-            and edge["target"] in visible_node_ids
-        ):
-            filtered_edges.append(edge)
-
+    categories = {
+        "unit": "Plant Operational Units",
+        "equipment": "Mechanical & Electrical Assets",
+        "sensor": "Telemetry & Sensor Probes",
+        "defect": "NDT Defects & Failure Modes (Level 2+)",
+        "sop": "Standards & Compliance SOPs",
+        "component": "Subsystems & Assemblies",
+        "action": "Maintenance Remediations",
+        "classified": "Sovereign Classified Formulas & Keys (Level 3)",
+    }
+    if enrichment is not None:
+        categories["document"] = "Authorized indexed document references"
     return {
-        "user_role": current_role,
+        "user_role": current_user.role,
         "effective_clearance": effective_role,
         "clearance_level": effective_level,
-        "nodes_count": len(filtered_nodes),
-        "edges_count": len(filtered_edges),
-        "hidden_nodes": hidden_node_count,
-        "nodes": filtered_nodes,
-        "edges": filtered_edges,
-        "categories": {
-            "unit": "Plant Operational Units",
-            "equipment": "Mechanical & Electrical Assets",
-            "sensor": "Telemetry & Sensor Probes",
-            "defect": "NDT Defects & Failure Modes (Level 2+)",
-            "sop": "Standards & Compliance SOPs",
-            "component": "Subsystems & Assemblies",
-            "action": "Maintenance Remediations",
-            "document": "Live Ingested Documents (ChromaDB)",
-            "classified": "Sovereign Classified Formulas & Keys (Level 3)",
-        },
+        "graph_service": "available" if graph_available else "unavailable",
+        "builtin_graph": "available",
+        "document_enrichment": "available" if enrichment is not None else "blocked",
+        "nodes_count": len(nodes),
+        "edges_count": len(edges),
+        "hidden_nodes": hidden,
+        "nodes": nodes,
+        "edges": edges,
+        "links": edges,
+        "categories": categories,
     }

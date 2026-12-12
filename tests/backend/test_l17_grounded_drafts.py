@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import io
+import re
 from datetime import datetime, timezone
 from uuid import uuid4
 from xml.etree import ElementTree
@@ -11,14 +12,16 @@ from zipfile import ZipFile
 from docx import Document
 from openpyxl import load_workbook
 from pypdf import PdfReader
+import pytest
 
 from backend.api import local_drafts
 from backend.auth.models import User
 from backend.auth.security import hash_password
 from backend.tools.local_drafts import DRAFT_TOOL
+from test_a22_async_offline import run_offline
 from test_l2_local_turns import api_client, history_path, login, new_turn, parse_events, workbench
 from test_l3_durable_history import durable_environment
-from test_l9_local_knowledge import fixture_selection, upload
+from test_l9_local_knowledge import fixture_selection, remove, upload
 from test_l15_local_documents import _import, _pdf, _xlsx
 from test_l16_local_images import attach
 
@@ -146,6 +149,76 @@ def test_renderers_preserve_pdf_and_xlsx_native_positions(workbench, capsys, mon
             assert (await client.get(path + '/download?revision=2')).status_code == 404
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize('mutation', ['replace', 'remove'])
+def test_cross_session_source_change_rejects_saved_evidence_preview_and_submit(workbench, capsys, monkeypatch, mutation):
+    async def exercise():
+        async with workbench.router.lifespan_context(workbench), api_client(workbench) as first, api_client(workbench) as second:
+            password = re.search(r"this run's password: (\S+)", capsys.readouterr().out)[1]
+            for client in (first, second):
+                logged_in = await client.post('/api/auth/login', json={'username': 'local_dev', 'password': password})
+                assert logged_in.status_code == 200
+            calls = fixture_selection(workbench, monkeypatch)
+            label = 'pressure.txt'
+            contents = b'P-501 normal pressure is 8 bar.'
+            source = (await upload(first, label, contents)).json()
+            origin = await new_turn(first)
+            other = await new_turn(second)
+            question = 'What is normal pressure for P-501?'
+            old_answer = await converse(first, origin, question, knowledge_source_ids=[source['source_id']])
+            history_url = history_path(origin)
+            before = (await first.get(history_url)).json()['messages'][-1]
+            assert before['local_knowledge']['citations'][0]['revision'] == source['revision']
+            draft = {'session_id': origin['session_id'], 'turn_id': str(uuid4()),
+                     'message': 'Create a report.', 'draft_turn_ids': [old_answer['turn_id']]}
+            preview = await first.post('/api/chat/workflow-preview', json=draft)
+            assert preview.status_code == 200
+            assert preview.json()['sources'] == [{'label': label, 'revision': source['revision']}]
+
+            updated = b'P-501 normal pressure is 9 bar.'
+            if mutation == 'replace':
+                result = await upload(second, label, updated, previous=source)
+                assert result.status_code == 200
+            else:
+                assert (await remove(second, source)).status_code == 200
+                result = await upload(second, 'current-pressure.txt', updated)
+                assert result.status_code == 201
+            current = result.json()
+            new_answer = await converse(second, other, question, knowledge_source_ids=[current['source_id']])
+
+            after = (await first.get(history_url)).json()['messages'][-1]
+            assert after['id'] == before['id'] and after['withheld'] is True
+            assert after['local_knowledge']['citations'] == []
+            assert '9 bar' not in after['content']
+            calls_before = len(calls)
+            for path, command in (
+                ('/api/chat/workflow-preview', draft),
+                ('/api/chat', {**draft, 'workflow_preview': preview.json()['token']}),
+                ('/api/chat/workflow-preview', {**draft, 'draft_turn_ids': [new_answer['turn_id']]}),
+            ):
+                denied = await first.post(path, json=command)
+                assert denied.status_code == 409
+                assert denied.headers['X-Error-Code'] == 'LOCAL_DRAFT_EVIDENCE'
+            assert len(calls) == calls_before
+            assert (await first.get(history_url + '/drafts')).json()['drafts'] == []
+            assert draft['turn_id'] not in [item['id'] for item in (await first.get(history_url)).json()['messages']]
+
+            selected = await converse(first, origin, question, knowledge_source_ids=[current['source_id']])
+            recovery = {**draft, 'turn_id': str(uuid4()), 'draft_turn_ids': [selected['turn_id']]}
+            reviewed = await first.post('/api/chat/workflow-preview', json=recovery)
+            assert reviewed.status_code == 200
+            assert reviewed.json()['sources'] == [{'label': current['label'], 'revision': current['revision']}]
+            accepted = await first.post('/api/chat', json={**recovery, 'workflow_preview': reviewed.json()['token']})
+            assert parse_events(accepted)[-1]['type'] == 'done'
+            [saved] = (await first.get(history_url + '/drafts')).json()['drafts']
+            assert saved['turn_id'] == recovery['turn_id']
+            references = [row['source'] for row in saved['findings'] if row.get('source')]
+            assert references and {(ref['source_id'], ref['revision']) for ref in references} == {
+                (current['source_id'], current['revision']),
+            }
+
+    run_offline(exercise())
 
 
 def test_stale_receipts_insufficiency_and_owned_download(workbench, capsys, monkeypatch):

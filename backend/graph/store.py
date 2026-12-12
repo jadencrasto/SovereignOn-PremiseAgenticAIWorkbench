@@ -122,6 +122,15 @@ class KnowledgeGraphStore:
                 else:
                     raise
 
+    def topology_available(self) -> bool:
+        """Check the seeded graph without reading mixed document records or citations."""
+        uri = self.db_path.resolve().as_uri() + "?mode=ro"
+        with self._lock, closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
+            return (
+                conn.execute("SELECT 1 FROM kg_nodes WHERE is_static = 1 LIMIT 1").fetchone() is not None
+                and conn.execute("SELECT 1 FROM kg_edges WHERE is_static = 1 LIMIT 1").fetchone() is not None
+            )
+
     def seed_static_topology(self) -> Tuple[int, int]:
         """
         Idempotently seeds baseline company topology and assets into SQLite.

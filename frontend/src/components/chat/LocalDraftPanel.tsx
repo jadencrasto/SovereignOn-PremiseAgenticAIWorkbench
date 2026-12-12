@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
-import { apiRequest } from '../../api/client';
+import { apiRequest, ApiError } from '../../api/client';
+import { workflowRequestMessage } from '../../api/workflows';
 import type { ChatMessage, LocalKnowledgeResult } from '../../types';
+import { draftEvidenceOptions, MAX_DRAFT_EVIDENCE_TURNS } from './localTurns';
 
 type Finding = {
   topic: string;
@@ -23,6 +25,7 @@ type Draft = {
   state: 'draft' | 'approved' | 'exported' | 'stale' | 'cancelled';
   exporting: boolean;
   pending_revision?: boolean;
+  historical?: boolean;
   history?: number[];
   available_formats?: string[];
   change?: { parent: number; operation: string; created_at: string; sections: string[]; added: number; removed: number; unverified: number };
@@ -48,11 +51,22 @@ const workflowLabels = {
   draft: 'Draft assembled',
 };
 
+const draftLabels: Record<Draft['state'], string> = {
+  draft: 'Draft', approved: 'Local review confirmed', exported: 'Local export ready',
+  stale: 'Evidence changed', cancelled: 'Cancelled',
+};
+
+function draftStatus(draft: Draft) {
+  return draft.state === 'exported' && draft.historical ? 'Local export recorded'
+    : draftLabels[draft.state] ?? 'Status unavailable';
+}
+
 function location(finding: Finding) {
   const source = finding.source;
   if (!source) return '';
   const locator = finding.field?.document_locator ?? source.document_locator;
-  if (!locator) return `line ${source.line}, span ${source.start}–${source.end}`;
+  if (!locator) return `${source.line_end && source.line_end > source.line
+    ? `lines ${source.line}–${source.line_end}` : `line ${source.line}`}, span ${source.start}–${source.end}`;
   if (locator.format === 'xlsx') return `${locator.sheet}!${locator.cell ?? locator.range ?? ''}`;
   if (locator.format === 'pdf') return `page ${locator.page}${locator.block ? `, block ${locator.block}` : ''}`;
   if (locator.paragraph) return `paragraph ${locator.paragraph}`;
@@ -61,6 +75,7 @@ function location(finding: Finding) {
 
 type Props = {
   sessionId: string;
+  retention?: 'disposable' | 'durable';
   messages: ChatMessage[];
   refreshKey: string;
   selected: string[];
@@ -73,73 +88,99 @@ type Props = {
 
 type Edit = { id: string; revision: number; title: string; summary: string; wording: Record<number, string> };
 
-export function LocalDraftPanel({ sessionId, messages, refreshKey, selected, onSelection,
+export function LocalDraftPanel({ sessionId, retention, messages, refreshKey, selected, onSelection,
   reviewTurnId, reviewDraftId, draftTarget, onDraftTarget }: Props) {
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [edit, setEdit] = useState<Edit>();
   const [action, setAction] = useState('');
   const [error, setError] = useState('');
   const [reload, setReload] = useState(0);
+  const [listState, setListState] = useState<'loading' | 'ready' | 'error'>('loading');
   const generation = useRef(0);
   const [historical, setHistorical] = useState<{ id: string; revision: number; preview?: Draft }>();
-  const historyRequest = useRef(0);
+  const historyRequest = useRef<AbortController | null>(null);
+  const mutation = useRef<AbortController | null>(null);
+  const cancellation = useRef<AbortController | null>(null);
   const base = `/api/chat/sessions/${encodeURIComponent(sessionId)}/drafts`;
+  const [loadedBase, setLoadedBase] = useState(base);
   useEffect(() => {
+    setLoadedBase(base);
+    setDrafts([]);
+    setListState('loading');
+    setEdit(undefined);
+    setAction('');
+    setError('');
+    return () => {
+      historyRequest.current?.abort();
+      mutation.current?.abort();
+      cancellation.current?.abort();
+      historyRequest.current = mutation.current = cancellation.current = null;
+    };
+  }, [base]);
+  useEffect(() => {
+    if (action) return;
+    setListState('loading');
     const controller = new AbortController();
     const version = ++generation.current;
-    historyRequest.current++;
+    historyRequest.current?.abort();
     setHistorical(undefined);
     void apiRequest<{ drafts: Draft[] }>(base, { signal: controller.signal }).then(result => {
-      if (generation.current === version) {
+      if (!controller.signal.aborted && generation.current === version) {
         setDrafts(result.drafts);
+        setListState('ready');
         const ownRevision = result.drafts.find(row => row.id === draftTarget?.id && row.revision_turn_id &&
           row.revision_turn_id === reviewTurnId);
         if (ownRevision && ownRevision.revision !== draftTarget?.revision) {
           onDraftTarget?.({ id: ownRevision.id, revision: ownRevision.revision });
         }
       }
-    }).catch(() => {
+    }).catch(failure => {
       if (!controller.signal.aborted && generation.current === version) {
         setDrafts([]);
-        setError('Local drafts could not be loaded.');
+        setListState('error');
+        setError(workflowRequestMessage(failure, 'Local drafts could not be loaded.'));
       }
     });
     return () => controller.abort();
-  }, [base, refreshKey, reload]);
+  }, [base, refreshKey, reload, action]);
 
   async function showRevision(draft: Draft, revision: number) {
-    const version = ++historyRequest.current;
+    historyRequest.current?.abort();
     if (revision === draft.revision) {
       setHistorical(undefined);
       return;
     }
     setHistorical({ id: draft.id, revision });
     setError('');
+    const controller = new AbortController();
+    historyRequest.current = controller;
     try {
-      const preview = await apiRequest<Draft>(`${base}/${encodeURIComponent(draft.id)}/revisions/${revision}`);
-      if (historyRequest.current === version) setHistorical({ id: draft.id, revision, preview });
+      const preview = await apiRequest<Draft>(`${base}/${encodeURIComponent(draft.id)}/revisions/${revision}`, { signal: controller.signal });
+      if (controller.signal.aborted) return;
+      if (preview.id !== draft.id || preview.revision !== revision) throw new Error('Unexpected revision');
+      setHistorical({ id: draft.id, revision, preview });
     } catch (error) {
-      if (historyRequest.current !== version) return;
+      if (controller.signal.aborted) return;
       setHistorical(undefined);
-      setError(error instanceof Error ? error.message : 'The earlier draft revision could not be loaded.');
+      setError(workflowRequestMessage(error, 'The earlier draft revision could not be loaded.'));
+      if (error instanceof ApiError && error.status === 409) {
+        setReload(value => value + 1);
+      }
     }
   }
 
-  const evidence = messages.flatMap((message, index) => {
-    const user = messages[index - 1];
-    if (message.role !== 'assistant' || message.withheld || user?.localTurn?.state !== 'completed'
-      || user.localTurn.assistant_id !== message.id) return [];
-    if (message.localKnowledge && message.localKnowledge.state !== 'unavailable') {
-      return [{ id: user.id, label: user.content }];
-    }
-    if (message.localVisual && user.attachments?.some(file => file.localAvailable)) {
-      return [{ id: user.id, label: `Image analysis · ${user.attachments[0].filename}` }];
-    }
-    return [];
-  }).reverse().slice(0, 10);
+  const evidence = draftEvidenceOptions(messages);
+  const available = new Set(evidence.map(row => row.id));
+  const unavailable = selected.filter(id => !available.has(id));
+  const visibleEvidence = evidence.filter((row, index) => index < 10 || selected.includes(row.id));
 
   async function change(draft: Draft, operation: 'edit' | 'approve' | 'export' | 'cancel-export' | 'cancel-workflow' | 'remove') {
-    if (action && operation !== 'cancel-export' && operation !== 'cancel-workflow') return;
+    const isCancellation = operation === 'cancel-export' || operation === 'cancel-workflow';
+    if (loadedBase !== base || !drafts.includes(draft) || cancellation.current ||
+        (mutation.current && !isCancellation)) return;
+    const controller = new AbortController();
+    const request = isCancellation ? cancellation : mutation;
+    request.current = controller;
     const requestPath = `${base}/${encodeURIComponent(draft.id)}`;
     const url = operation === 'edit' ? requestPath : operation === 'remove'
       ? `${requestPath}?revision=${draft.revision}` : `${requestPath}/${operation}`;
@@ -147,51 +188,72 @@ export function LocalDraftPanel({ sessionId, messages, refreshKey, selected, onS
     const body = operation === 'edit' && edit
       ? { revision: edit.revision, title: edit.title, summary: edit.summary, wording: edit.wording }
       : { revision: draft.revision };
-    if (operation !== 'cancel-export') setAction(`${operation}:${draft.id}`);
+    if (!mutation.current || !isCancellation) setAction(`${operation}:${draft.id}`);
     setError('');
     generation.current++;
+    historyRequest.current?.abort();
+    setHistorical(undefined);
     try {
-      const result = await apiRequest<Draft>(url, { method, ...(method === 'DELETE' ? {} : { body: JSON.stringify(body) }) });
+      const result = await apiRequest<Draft>(url, { method, signal: controller.signal,
+        ...(method === 'DELETE' ? {} : { body: JSON.stringify(body) }) });
+      if (controller.signal.aborted) return;
       if (operation === 'remove') setDrafts(current => current.filter(row => row.id !== draft.id));
-      else setDrafts(current => current.map(row => row.id === draft.id && row.revision <= result.revision ? result : row));
+      else if (operation !== 'cancel-export' && result.id === draft.id) {
+        setDrafts(current => current.map(row => row.id === result.id && row.revision <= result.revision &&
+          !(row.state === 'cancelled' && row.revision === result.revision) ? result : row));
+      }
       if (operation === 'edit') setEdit(undefined);
     } catch (error) {
-      setError(error instanceof Error ? error.message : 'The draft operation failed.');
-      try {
-        const version = ++generation.current;
-        const result = await apiRequest<{ drafts: Draft[] }>(base);
-        if (version === generation.current) setDrafts(result.drafts);
-      } catch {
-        setDrafts([]);
-      }
+      if (controller.signal.aborted) return;
+      setError(workflowRequestMessage(error, operation === 'export'
+        ? 'The local export could not be completed.' : 'The draft operation could not be completed.'));
+      if (operation === 'edit') setEdit(undefined);
     } finally {
-      if (operation !== 'cancel-export') setAction('');
+      if (request.current === controller) {
+        request.current = null;
+        if (!mutation.current && !cancellation.current) {
+          setAction('');
+          setReload(value => value + 1);
+        }
+      }
     }
   }
 
   const reviewing = (draft: Draft) => reviewDraftId ? draft.id === reviewDraftId :
     Boolean(reviewTurnId && [draft.turn_id, draft.revision_turn_id].includes(reviewTurnId));
+  if (loadedBase !== base) return null;
   return (
-    <details open={drafts.some(reviewing) || undefined}
+    <details id="local-draft-panel" open={drafts.some(reviewing) || undefined}
       className="shrink-0 border-t border-slate-200 px-5 py-2 text-sm text-slate-700">
       <summary className="cursor-pointer font-medium">Drafts{drafts.length ? ` (${drafts.length})` : ''}
         {drafts.some(draft => draft.state === 'draft') && ' · Awaiting review'}
       </summary>
       <div className="max-h-[40vh] space-y-3 overflow-y-auto py-2">
-        <p className="text-xs">Ask chat to prepare a report or spreadsheet. The latest knowledge answer is used by default. Select an image analysis below to include it.</p>
+        {retention && <p className="text-xs">{retention === 'durable'
+          ? 'Drafts are retained with local conversation history.'
+          : 'Drafts last for this local run.'}</p>}
+        <p className="text-xs">After checking a cited passage, ask Chat to prepare a report or spreadsheet. Select evidence turns below to use specific answers, or leave the selection empty to use the latest eligible knowledge answer.</p>
+        <p className="text-xs">Drafts, reviews and exports stay local. Review applies to one revision. An edit creates a new revision that requires a new review before export.</p>
         {draftTarget && <p className="text-xs">Chat is targeting the selected draft at revision {draftTarget.revision}.{' '}
           <button type="button" className="underline" onClick={() => onDraftTarget?.()}>Clear draft target</button>
         </p>}
-        <button type="button" className="text-xs underline" disabled={!!action}
+        <button type="button" className="text-xs underline" disabled={!!action || listState === 'loading'}
           onClick={() => { setError(''); setReload(value => value + 1); }}>Refresh drafts</button>
-        {evidence.length > 0 && <fieldset className="space-y-1 text-xs">
+        {listState === 'loading' && <p role="status" className="text-xs">Checking local drafts…</p>}
+        {listState === 'ready' && drafts.length === 0 && <p className="text-xs">No drafts in this conversation yet.</p>}
+        {(visibleEvidence.length > 0 || selected.length > 0) && <fieldset className="space-y-1 text-xs">
           <legend className="font-medium">Evidence turns (up to five)</legend>
-          {evidence.map(row => <label key={row.id} className="flex items-baseline gap-2">
+          {visibleEvidence.map(row => <label key={row.id} className="flex items-baseline gap-2">
             <input type="checkbox" checked={selected.includes(row.id)}
-              disabled={!selected.includes(row.id) && selected.length >= 5}
+              disabled={!selected.includes(row.id) && selected.length >= MAX_DRAFT_EVIDENCE_TURNS}
               onChange={event => onSelection(event.target.checked ? [...selected, row.id] : selected.filter(id => id !== row.id))} />
             <span className="truncate">{row.label}</span>
           </label>)}
+          {unavailable.length > 0 && <p role="status">
+            {unavailable.length} selected {unavailable.length === 1 ? 'answer is' : 'answers are'} unavailable.
+            {' '}Wait for conversation refresh or <button type="button" className="underline"
+              onClick={() => onSelection(selected.filter(id => available.has(id)))}>remove unavailable evidence</button>.
+          </p>}
           {selected.length > 0 && <button type="button" className="underline" onClick={() => onSelection([])}>Clear evidence selection</button>}
         </fieldset>}
         {error && <p role="alert" className="text-xs text-red-700">{error}</p>}
@@ -202,8 +264,11 @@ export function LocalDraftPanel({ sessionId, messages, refreshKey, selected, onS
           return <details key={draft.id} open={reviewing(draft) || undefined}
             className="rounded border border-slate-200 p-2">
             <summary className="cursor-pointer break-words font-medium">
-              {draft.title} · {draft.format.toUpperCase()} · revision {draft.revision} · {draft.state}
+              {draft.title} · {draft.format.toUpperCase()} · current revision {draft.revision} · {draft.pending_revision ? 'Refinement interrupted' : draftStatus(draft)}
             </summary>
+            {draft.state === 'draft' && !draft.pending_revision && <p className="my-2 text-xs">
+              Confirm local review of revision {draft.revision} to request an export.
+            </p>}
             {draft.pending_revision && <p role="status" className="my-2 text-xs">A refinement was interrupted. Retry the chat turn to finish it.</p>}
             {draft.change && <p className="my-2 text-xs">
               Previous revision {draft.change.parent} · {draft.change.operation.replaceAll('_', ' ')}
@@ -211,14 +276,14 @@ export function LocalDraftPanel({ sessionId, messages, refreshKey, selected, onS
               {` · ${draft.change.added} findings added or changed · ${draft.change.removed} removed or replaced · ${draft.change.unverified} edited findings unverified`}
             </p>}
             {!!draft.history?.length && !draft.pending_revision && <label className="flex gap-2 text-xs">Compare with earlier revision
-              <select value={prior?.revision ?? draft.revision} onChange={event => void showRevision(draft, Number(event.target.value))}>
+              <select disabled={!!action} value={prior?.revision ?? draft.revision} onChange={event => void showRevision(draft, Number(event.target.value))}>
                 <option value={draft.revision}>Current revision</option>
                 {[...draft.history].reverse().map(revision => <option key={revision} value={revision}>Revision {revision}</option>)}
               </select>
             </label>}
             {prior && <section className="my-2 rounded border p-2 text-xs">
               {prior.preview ? <>
-                <h4 className="font-medium">Revision {prior.revision} · {prior.preview.state} · read-only</h4>
+                <h4 className="font-medium">Revision {prior.revision} · {draftStatus(prior.preview)} · read-only</h4>
                 <p>{prior.preview.title} · {prior.preview.format.toUpperCase()}</p>
                 <p>Summary wording is unverified. {prior.preview.summary}</p>
                 <ol>{prior.preview.findings.map((row, index) => <li key={index} className="break-words">
@@ -226,11 +291,11 @@ export function LocalDraftPanel({ sessionId, messages, refreshKey, selected, onS
                 </li>)}</ol>
               </> : <p role="status">Loading earlier revision.</p>}
             </section>}
-            {draft.workflow_steps && <p className="my-2 text-xs text-slate-600">
+            {draft.workflow_steps && !draft.pending_revision && <p className="my-2 text-xs text-slate-600">
               {draft.state === 'cancelled' ? 'Workflow cancelled.' : draft.state === 'stale' ? 'Evidence changed. Start a new workflow.' :
                 [...draft.workflow_steps.map(step => workflowLabels[step]),
                   draft.state === 'exported' ? 'Export ready' : draft.exporting ? 'Exporting' :
-                    draft.state === 'approved' ? 'Ready to export' : 'Awaiting your approval'].join(' · ')}
+                  draft.state === 'approved' ? 'Ready to export' : 'Awaiting your local review'].join(' · ')}
             </p>}
             {editing ? <div className="my-2 grid gap-2">
               <label className="grid">Title
@@ -294,11 +359,12 @@ export function LocalDraftPanel({ sessionId, messages, refreshKey, selected, onS
                   <button type="button" disabled={!!action || exporting} className="underline"
                     onClick={() => setEdit({id: draft.id, revision: draft.revision, title: draft.title, summary: draft.summary, wording: {}})}>Edit</button>
                   {draft.state === 'draft' && <button type="button" disabled={!!action} className="underline"
-                    onClick={() => void change(draft, 'approve')}>Approve revision {draft.revision}</button>}
+                    onClick={() => void change(draft, 'approve')}>Confirm local review of revision {draft.revision}</button>}
                   {draft.state === 'approved' && !exporting && <button type="button" disabled={!!action} className="underline"
                     onClick={() => void change(draft, 'export')}>Export locally</button>}
-                  {draft.state === 'exported' && <a className="underline"
-                    href={`${base}/${encodeURIComponent(draft.id)}/download?revision=${draft.revision}`}>Download {draft.format.toUpperCase()}</a>}
+                  {draft.state === 'exported' && !draft.historical && <a className="underline"
+                    href={`${base}/${encodeURIComponent(draft.id)}/download?revision=${draft.revision}`}
+                    aria-label={`Download ${draft.format.toUpperCase()} revision ${draft.revision}`}>Download {draft.format.toUpperCase()}</a>}
                 </>}
                 {onDraftTarget && !draft.pending_revision && draft.state !== 'cancelled' && <button type="button"
                   className="underline" disabled={!!action || exporting}

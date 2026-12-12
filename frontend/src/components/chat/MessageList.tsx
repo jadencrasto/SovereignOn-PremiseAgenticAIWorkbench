@@ -4,14 +4,17 @@
  * Industrial Terminal Stream & Dispatch Matrix (White & Light Blue Style)
  */
 
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type { ChatMessage } from '../../types';
 import { MessageItem } from './MessageItem';
+import { EvidenceInspection, evidenceKey } from './EvidenceInspection';
 import { ArrowUpRight } from 'lucide-react';
 
 interface MessageListProps {
   messages: ChatMessage[];
+  evidenceSessionId?: string;
   focusMessageId?: string;
+  renderDraftEvidenceAction?: (messageId: string) => React.ReactNode;
   onSelectPrompt?: (prompt: string) => void;
   onRetry?: (content: string) => void;
   onApprove?: (taskId: string) => void;
@@ -20,7 +23,9 @@ interface MessageListProps {
 
 export const MessageList: React.FC<MessageListProps> = ({
   messages,
+  evidenceSessionId,
   focusMessageId,
+  renderDraftEvidenceAction,
   onSelectPrompt,
   onRetry,
   onApprove,
@@ -30,6 +35,15 @@ export const MessageList: React.FC<MessageListProps> = ({
   const focusedMessageRef = useRef<HTMLDivElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const isNearBottomRef = useRef<boolean>(true);
+  const [selection, setSelection] = useState<{
+    sessionId: string; messageId: string; number: number; citationKey: string;
+  }>();
+  const activeEvidence = selection?.sessionId === evidenceSessionId && selection && messages.some(message =>
+    message.id === selection.messageId && !message.withheld && message.localKnowledge?.citations.some(
+      citation => evidenceKey(citation) === selection.citationKey)) ? selection : undefined;
+  useEffect(() => {
+    if (!activeEvidence && selection) setSelection(undefined);
+  }, [activeEvidence, selection]);
 
   // Track whether user is near bottom of scroll
   const handleScroll = () => {
@@ -160,6 +174,26 @@ export const MessageList: React.FC<MessageListProps> = ({
         const row = <MessageItem
           key={message.id}
           message={message}
+          draftEvidenceAction={renderDraftEvidenceAction?.(message.id)}
+          renderEvidence={evidenceSessionId ? (citation, location, renderDetails) => {
+            const citationKey = evidenceKey(citation);
+            if (!citationKey) return <p className="mt-2 text-slate-600">Focused inspection requires an exact source revision and a supported locator.</p>;
+            const isSelected = activeEvidence?.messageId === message.id && activeEvidence.citationKey === citationKey;
+            return <>
+              <button type="button" className="mt-2 text-blue-800 underline focus-visible:outline"
+                aria-expanded={isSelected}
+                onClick={() => setSelection({ sessionId: evidenceSessionId, messageId: message.id, number: citation.number, citationKey })}>
+                Inspect evidence <span className="sr-only">for citation {citation.number}</span>
+              </button>
+              {isSelected && <EvidenceInspection key={citationKey} sessionId={evidenceSessionId} messageId={message.id}
+                citation={citation} citationKey={citationKey} location={location} renderDetails={renderDetails} onClose={() => {
+                  setSelection(undefined);
+                  document.getElementById(`evidence-${message.id}-${citation.number}`)?.querySelector('button')?.focus();
+                }} />}
+            </>;
+          } : undefined}
+          onCloseEvidence={number => setSelection(current => current?.messageId === message.id && current.number === number
+            ? undefined : current)}
           onRetry={onRetry}
           onApprove={onApprove}
           onReject={onReject}

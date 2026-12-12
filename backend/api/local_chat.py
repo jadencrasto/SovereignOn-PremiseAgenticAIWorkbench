@@ -11,9 +11,10 @@ from contextlib import aclosing
 from typing import Literal
 from uuid import UUID
 
+import anyio
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.requests import ClientDisconnect
 
 from backend.agent.engine import LocalToolError
@@ -25,11 +26,31 @@ from backend.api.chat import StreamingResponse
 from backend.auth.dependencies import get_current_user
 from backend.auth.request_context import dispatch_identity_resolver, request_tools_enabled
 from backend.health import routes as health
+from backend.health.capabilities import loopback_tags_url
+from backend.local_investigation_evidence import AnalysisSelection, EvidenceAdd, EvidenceChange, EvidenceStore
+from backend.local_investigations import (
+    MAX_BODY as MAX_INVESTIGATION_BODY, InvestigationConflict, InvestigationContent, InvestigationId,
+    InvestigationMissing, InvestigationPage, InvestigationRecord, InvestigationTransition, InvestigationUpdate, Lifecycle, VersionGuard,
+)
+from backend.models.ollama_provider import MODEL_TIMEOUT_MESSAGE
 from backend.multimodal.local_images import MAX_IMAGE_BYTES, LocalImageRef, image_format, prepare_image, refers_to_image
 from backend.multimodal.text_file import MAX_TEXT_FILE_BYTES, TextFileError
 from backend.rag.local_documents import MAX_DOCUMENT_BYTES, document_format, import_document, validate_document_upload
+from backend.rag.local_change_impact import ImpactInputError, interpretation_request, verified_interpretation
+from backend.rag.local_consistency import (
+    MAX_ANALYSIS_BODY, ConsistencyAnalysis, ConsistencyLimit, consistency_findings, consistency_request, strict_json_loads,
+)
+from backend.rag.local_conclusions import (
+    MAX_CONCLUSION_BODY, ConclusionAnalysis, ConclusionLimit, conclusion_request, conclusion_suggestions, selected_location,
+)
+from backend.rag.local_investigation_comparison import (
+    MAX_COMPARISON_BODY, ComparisonContext, ComparisonLimit, InvestigationComparison, comparison_request, comparison_suggestions, passage_identity,
+)
+from backend.rag.local_troubleshooting import (
+    InvestigationContext, TroubleshootingLimit, grounded_troubleshooting, troubleshooting_request,
+)
 from backend.rag.local_knowledge import (
-    KNOWLEDGE_FIELD, KnowledgeConflict, KnowledgeQuestionError, KnowledgeScope, ScopedSource,
+    KNOWLEDGE_FIELD, MAX_QUESTION, Citation, ComparisonPair, KnowledgeConflict, KnowledgeQuestionError, KnowledgeScope, Revision, ScopedSource,
     knowledge_question, question_parts,
 )
 from backend.schemas.chat import ChatMessage, ChatRequest, ChatResponse, MessageRole
@@ -140,6 +161,215 @@ async def read_local_knowledge(request: Request, user=Depends(get_current_user))
     return _owned_knowledge(request, user).status(user.id)
 
 
+class InvestigationSearch(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True, str_strip_whitespace=True)
+    query: str = Field(min_length=1, max_length=MAX_QUESTION)
+    source: Revision | None = None
+
+
+class InvestigationEvidence(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    references: list[Citation] = Field(min_length=1, max_length=12)
+
+
+@router.post("/local-knowledge/investigation/search")
+async def search_investigation(body: InvestigationSearch, request: Request, user=Depends(get_current_user)):
+    corpus = _owned_knowledge(request, user)
+    try:
+        items = corpus.search_registered_evidence(user.id, body.query, body.source)
+    except PermissionError:
+        raise HTTPException(403, "Local knowledge corpus unavailable.") from None
+    except KeyError:
+        raise HTTPException(404, "The selected registered source is unavailable.") from None
+    except KnowledgeConflict:
+        raise HTTPException(409, "The selected source changed. Choose its current revision.") from None
+    return JSONResponse({'items': items}, headers={"Cache-Control": "no-store"})
+
+
+@router.post("/local-knowledge/investigation/evidence")
+async def inspect_investigation(body: InvestigationEvidence, request: Request, user=Depends(get_current_user)):
+    corpus = _owned_knowledge(request, user)
+    try:
+        items = corpus.inspect_registered_evidence(user.id, body.references)
+    except PermissionError:
+        raise HTTPException(403, "Local knowledge corpus unavailable.") from None
+    return JSONResponse({'items': items}, headers={"Cache-Control": "no-store"})
+
+
+def _read_comparison(pair, request, user):
+    corpus = _owned_knowledge(request, user)
+    try:
+        result = corpus.compare(user.id, pair)
+    except PermissionError:
+        raise HTTPException(403, "Local knowledge corpus unavailable.") from None
+    except KeyError:
+        raise HTTPException(404, "A selected registered source is unavailable.") from None
+    except KnowledgeConflict as exc:
+        raise HTTPException(409, str(exc)) from None
+    except TextFileError as exc:
+        raise HTTPException(exc.status, str(exc), headers={"X-Error-Code": "LOCAL_COMPARISON_TEXT"}) from None
+    if _owned_knowledge(request, user) is not corpus:
+        raise HTTPException(409, "Local knowledge changed during comparison.")
+    return corpus, result
+
+
+@router.post("/local-knowledge/compare")
+async def compare_local_knowledge(pair: ComparisonPair, request: Request, user=Depends(get_current_user)):
+    _, result = _read_comparison(pair, request, user)
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+
+class ChangeInterpretation(ComparisonPair):
+    comparison_id: str = Field(pattern=r'^[0-9a-f]{64}$')
+    change_id: str = Field(pattern=r'^change-[1-9][0-9]{0,3}$')
+    model: str = Field(min_length=1, max_length=180)
+
+
+def _check_interpretation_pair(corpus, body, request, user):
+    if _owned_knowledge(request, user) is not corpus:
+        raise HTTPException(409, "Local knowledge changed during interpretation.")
+    try:
+        corpus.comparison_sources(user.id, body)
+    except (KeyError, KnowledgeConflict):
+        raise HTTPException(409, "A compared source changed or is unavailable.") from None
+    except PermissionError:
+        raise HTTPException(403, "Local knowledge corpus unavailable.") from None
+
+
+async def _wait_for_interpretation(request, operation, seconds):
+    async def disconnected():
+        while (await request.receive())['type'] != 'http.disconnect':
+            pass
+
+    result = asyncio.create_task(asyncio.wait_for(operation, timeout=seconds))
+    disconnect = asyncio.create_task(disconnected())
+    try:
+        done, _ = await asyncio.wait((result, disconnect), return_when=asyncio.FIRST_COMPLETED)
+        if disconnect in done:
+            raise HTTPException(499, "Interpretation cancelled.")
+        return result.result()
+    finally:
+        result.cancel()
+        disconnect.cancel()
+        await asyncio.gather(result, disconnect, return_exceptions=True)
+
+
+def _local_review_model(state, selected):
+    router = state.model_router
+    provider_name, model = router.resolve_model(selected)
+    try:
+        loopback_tags_url(state.settings.ollama_base_url)
+    except ValueError:
+        raise HTTPException(503, "A local model service is unavailable.", headers={"X-Error-Code": "MODEL_UNAVAILABLE"}) from None
+    if provider_name != 'ollama':
+        raise HTTPException(503, "Select an available local text model.", headers={"X-Error-Code": "MODEL_UNAVAILABLE"})
+    return router, model
+
+
+async def _run_local_review(request, selected, router, prompt, revalidate, *, before_dispatch=None):
+    state = request.app.state
+    async def infer():
+        await health.refresh_local_inventory(state)
+        if before_dispatch is not None:
+            await before_dispatch()
+        revalidate()
+        readiness = health.model_readiness(state, selected)
+        if readiness['reason'] == 'ollama_check_failed':
+            raise HTTPException(503, "The local model service is unavailable.",
+                                headers={"X-Error-Code": "OLLAMA_UNAVAILABLE"})
+        if readiness['state'] != 'available':
+            raise HTTPException(503, "Select an available local text model.", headers={"X-Error-Code": "MODEL_UNAVAILABLE"})
+        return await router.get_provider('ollama').chat(prompt)
+
+    try:
+        response = await _wait_for_interpretation(request, infer(), min(60, state.settings.model_timeout_seconds))
+    except TimeoutError:
+        raise HTTPException(504, "Local interpretation timed out.", headers={"X-Error-Code": "MODEL_TIMEOUT"}) from None
+    except RuntimeError as exc:
+        code = _provider_error(exc)
+        status, message = {
+            'MODEL_TIMEOUT': (504, 'Local interpretation timed out.'),
+            'MODEL_INCOMPLETE': (502, 'The local model returned an invalid response.'),
+            'MODEL_UNAVAILABLE': (503, 'Select an available local text model.'),
+            'OLLAMA_UNAVAILABLE': (503, 'The local model service is unavailable.'),
+        }.get(code, (502, 'Local interpretation failed.'))
+        raise HTTPException(status, message, headers={"X-Error-Code": code}) from None
+    revalidate()
+    return response
+
+
+@router.post("/local-knowledge/compare/interpret")
+async def interpret_local_change(body: ChangeInterpretation, request: Request, user=Depends(get_current_user)):
+    corpus, comparison = _read_comparison(body, request, user)
+    if body.comparison_id != comparison['comparison_id']:
+        raise HTTPException(409, "The comparison no longer matches. Compare both revisions again.")
+    change = next((row for row in comparison['changes'] if row['id'] == body.change_id), None)
+    if change is None:
+        raise HTTPException(422, "The selected change is not in this comparison.")
+    router, model = _local_review_model(request.app.state, body.model)
+    try:
+        prompt, evidence = interpretation_request(change, model)
+    except ImpactInputError as exc:
+        raise HTTPException(422, str(exc), headers={"X-Error-Code": "IMPACT_LIMIT"}) from None
+    response = await _run_local_review(request, body.model, router, prompt,
+                                       lambda: _check_interpretation_pair(corpus, body, request, user))
+    try:
+        if response.provider != 'ollama' or response.model != model:
+            raise ImpactInputError('Unexpected model identity.')
+        interpretation = verified_interpretation(change, evidence, response.content)
+    except (ValueError, AttributeError):
+        raise HTTPException(502, "The local model response could not be grounded in the comparison.",
+                            headers={"X-Error-Code": "IMPACT_INVALID"}) from None
+    return JSONResponse({
+        'comparison_id': comparison['comparison_id'], 'model': body.model, 'interpretation': interpretation,
+    }, headers={"Cache-Control": "no-store"})
+
+
+class InvestigationAnalysis(InvestigationEvidence):
+    context: InvestigationContext
+    model: str = Field(min_length=1, max_length=180)
+
+
+@router.post("/local-knowledge/investigation/analyze")
+async def analyze_investigation(body: InvestigationAnalysis, request: Request, user=Depends(get_current_user)):
+    corpus = _owned_knowledge(request, user)
+    identities = {(ref.source_id, ref.revision, ref.passage) for ref in body.references}
+    if len(identities) != len(body.references):
+        raise HTTPException(422, "Select each investigation passage only once.")
+
+    def read_selected():
+        if _owned_knowledge(request, user) is not corpus:
+            raise HTTPException(409, "Local knowledge changed during analysis.")
+        try:
+            resolved = corpus.inspect_registered_evidence(user.id, body.references)
+        except PermissionError:
+            raise HTTPException(403, "Local knowledge corpus unavailable.") from None
+        if any(item is None for item in resolved):
+            raise HTTPException(409, "Selected investigation evidence is unavailable. Revalidate or reselect it.")
+        return resolved
+
+    items = read_selected()
+
+    def revalidate():
+        if read_selected() != items:
+            raise HTTPException(409, "Selected investigation evidence changed during analysis.")
+
+    router, model = _local_review_model(request.app.state, body.model)
+    try:
+        prompt = troubleshooting_request(body.context, items, model)
+    except TroubleshootingLimit as exc:
+        raise HTTPException(422, str(exc), headers={"X-Error-Code": "ANALYSIS_LIMIT"}) from None
+    response = await _run_local_review(request, body.model, router, prompt, revalidate)
+    try:
+        if response.provider != 'ollama' or response.model != model:
+            raise ValueError('Unexpected model identity.')
+        result = grounded_troubleshooting(body.context, items, response.content)
+    except (ValueError, AttributeError):
+        raise HTTPException(502, "The response could not be grounded in the selected evidence.",
+                            headers={"X-Error-Code": "ANALYSIS_INVALID"}) from None
+    return JSONResponse({'model': body.model, **result}, headers={"Cache-Control": "no-store"})
+
+
 async def _read_knowledge_upload(request, limit, message):
     payload = bytearray()
     try:
@@ -150,6 +380,452 @@ async def _read_knowledge_upload(request, limit, message):
     except ClientDisconnect:
         raise HTTPException(400, 'The upload connection closed before the file was received.') from None
     return bytes(payload)
+
+
+def _investigation_store(request, user):
+    store = _require_local_viewer(request, user).local_investigations
+    if store is None:
+        raise HTTPException(503, 'Saved investigations require durable local history.',
+                            headers={'X-Error-Code': 'INVESTIGATION_UNAVAILABLE'})
+    return store
+
+
+async def _investigation_body(request, schema):
+    payload = await _read_knowledge_upload(request, MAX_INVESTIGATION_BODY, 'The investigation record is too large.')
+    try:
+        return schema.model_validate(strict_json_loads(payload))
+    except (ValueError, RecursionError):
+        raise HTTPException(422, 'The investigation request is invalid.') from None
+
+
+async def _investigation_call(operation, *args):
+    try:
+        return await anyio.to_thread.run_sync(operation, *args)
+    except InvestigationMissing:
+        raise HTTPException(404, 'Investigation not found.') from None
+    except InvestigationConflict as exc:
+        raise HTTPException(409, {'message': 'Investigation could not be changed.',
+                                  'version': exc.version, 'lifecycle': exc.lifecycle},
+                            headers={'X-Error-Code': exc.code}) from None
+    except (sqlite3.Error, OSError, ValueError):
+        raise HTTPException(503, 'Investigation persistence is unavailable.',
+                            headers={'X-Error-Code': 'INVESTIGATION_UNAVAILABLE'}) from None
+
+
+@router.post('/local-investigations', status_code=201, response_model=InvestigationRecord)
+async def create_investigation(request: Request, user=Depends(get_current_user)):
+    store = _investigation_store(request, user)
+    body = await _investigation_body(request, InvestigationContent)
+    _investigation_store(request, user)
+    return await _investigation_call(store.create, user.id, body)
+
+
+@router.get('/local-investigations', response_model=InvestigationPage)
+async def list_investigations(request: Request, user=Depends(get_current_user),
+                              limit: int = Query(20, ge=1, le=50), offset: int = Query(0, ge=0, le=10_000),
+                              lifecycle: Lifecycle | None = None):
+    store = _investigation_store(request, user)
+    return await _investigation_call(store.list, user.id, limit, offset, lifecycle)
+
+
+@router.get('/local-investigations/{investigation_id}', response_model=InvestigationRecord)
+async def get_investigation(investigation_id: InvestigationId, request: Request, user=Depends(get_current_user)):
+    store = _investigation_store(request, user)
+    return await _investigation_call(store.get, user.id, investigation_id)
+
+
+@router.put('/local-investigations/{investigation_id}', response_model=InvestigationRecord)
+async def update_investigation(investigation_id: InvestigationId, request: Request, user=Depends(get_current_user)):
+    store = _investigation_store(request, user)
+    body = await _investigation_body(request, InvestigationUpdate)
+    _investigation_store(request, user)
+    return await _investigation_call(store.update, user.id, investigation_id, body)
+
+
+@router.post('/local-investigations/{investigation_id}/transition', response_model=InvestigationRecord)
+async def transition_investigation(investigation_id: InvestigationId, request: Request, user=Depends(get_current_user)):
+    store = _investigation_store(request, user)
+    body = await _investigation_body(request, InvestigationTransition)
+    _investigation_store(request, user)
+    return await _investigation_call(store.update, user.id, investigation_id, body)
+
+
+def _evidence_store(request, user):
+    return EvidenceStore(_investigation_store(request, user).path)
+
+
+def _resolve_associations(corpus, owner, items):
+    if not items:
+        return {}, {}
+    references = [Citation.model_validate(item['reference']) for item in items]
+    try:
+        resolved = corpus.inspect_registered_evidence(owner, references)
+    except PermissionError:
+        raise HTTPException(403, 'Local knowledge corpus unavailable.') from None
+    except (ValueError, OSError):
+        return {}, {item['id']: 'unconfirmed' for item in items}
+    if len(resolved) != len(items):
+        return {}, {item['id']: 'unconfirmed' for item in items}
+    proofs, failures = {}, {}
+    for item, proof in zip(items, resolved):
+        if proof is None:
+            failures[item['id']] = 'stale'
+        elif (not isinstance(proof, dict) or proof.get('reference') != item['reference']
+              or not isinstance(proof.get('citation'), dict) or selected_location(proof['citation']) != item['location']):
+            failures[item['id']] = 'unconfirmed'
+        else:
+            proofs[item['id']] = proof
+    return proofs, failures
+
+
+async def _association_view(request, user, store, investigation_id, expected=None):
+    record, items = await _investigation_call(store.view, user.id, investigation_id)
+    if expected is not None and record.version != expected:
+        raise HTTPException(409, 'Investigation version changed.', headers={'X-Error-Code': 'INVESTIGATION_VERSION_CONFLICT'})
+    proofs, failures = _resolve_associations(_owned_knowledge(request, user), user.id, items)
+    if any(item['id'] in failures and (item['verification'] != failures[item['id']] or item['review'] != 'unreviewed')
+           for item in items):
+        version = await _investigation_call(store.withdraw, user.id, investigation_id, record.version, failures)
+        record, items = await _investigation_call(store.view, user.id, investigation_id)
+        if record.version != version:
+            raise HTTPException(409, 'Investigation changed during verification.')
+        proofs, failures = _resolve_associations(_owned_knowledge(request, user), user.id, items)
+        if any(item['id'] in failures and item['verification'] == 'verified' for item in items):
+            raise HTTPException(409, 'Investigation evidence changed during verification.')
+    output = [{**item, 'proof': proofs.get(item['id']) if item['verification'] == 'verified' and item['id'] not in failures else None}
+              for item in items]
+    return record, output
+
+
+@router.get('/local-investigations/{investigation_id}/evidence')
+async def list_investigation_evidence(investigation_id: InvestigationId, request: Request, user=Depends(get_current_user),
+                                      expected_version: int | None = Query(None, ge=1, le=2**31 - 1)):
+    store = _evidence_store(request, user)
+    record, items = await _association_view(request, user, store, investigation_id, expected_version)
+    return {'version': record.version, 'items': items}
+
+
+@router.post('/local-investigations/{investigation_id}/evidence', status_code=201)
+async def add_investigation_evidence(investigation_id: InvestigationId, request: Request, user=Depends(get_current_user)):
+    store = _evidence_store(request, user)
+    body = await _investigation_body(request, EvidenceAdd)
+    record = await _investigation_call(store.get, user.id, investigation_id)
+    await _investigation_call(store._guard, record, body.expected_version)
+    corpus = _owned_knowledge(request, user)
+    proofs = _selected_review_evidence(request, user, corpus, [body.reference], [body.location],
+                                       error_code='HISTORICAL_EVIDENCE_CHANGED')
+    version = await _investigation_call(store.add, user.id, investigation_id, body, proofs[0])
+    return {'version': version}
+
+
+@router.post('/local-investigations/{investigation_id}/evidence/{association_id}/change')
+async def change_investigation_evidence(investigation_id: InvestigationId, association_id: InvestigationId,
+                                        request: Request, user=Depends(get_current_user)):
+    store = _evidence_store(request, user)
+    body = await _investigation_body(request, EvidenceChange)
+    record, items = await _investigation_call(store.view, user.id, investigation_id)
+    await _investigation_call(store.guard_evidence_change, record, body)
+    item = next((entry for entry in items if entry['id'] == association_id), None)
+    if item is None:
+        raise HTTPException(404, 'Evidence association not found.')
+    if item['version'] != body.expected_association_version:
+        raise HTTPException(409, 'Evidence association changed.', headers={'X-Error-Code': 'EVIDENCE_VERSION_CONFLICT'})
+    verification = None
+    if body.operation in ('revalidate', 'review'):
+        proofs, failures = _resolve_associations(_owned_knowledge(request, user), user.id, [item])
+        verification = 'verified' if association_id in proofs else failures[association_id]
+        if body.operation == 'review' and verification != 'verified':
+            await _investigation_call(store.withdraw, user.id, investigation_id, record.version, failures)
+            raise HTTPException(409, 'Attached evidence is no longer verified.')
+    version = await _investigation_call(store.change, user.id, investigation_id, association_id, body, verification)
+    return {'version': version}
+
+
+@router.get('/local-investigations/{investigation_id}/events')
+async def list_investigation_events(investigation_id: InvestigationId, request: Request, user=Depends(get_current_user),
+                                    after: int = Query(0, ge=0, le=2**63 - 1), limit: int = Query(20, ge=1, le=50)):
+    store = _evidence_store(request, user)
+    return {'items': await _investigation_call(store.events, user.id, investigation_id, after, limit)}
+
+
+@router.post('/local-investigations/{investigation_id}/report-snapshots', status_code=201)
+async def create_investigation_report_snapshot(investigation_id: InvestigationId, request: Request, user=Depends(get_current_user)):
+    store = _evidence_store(request, user)
+    body = await _investigation_body(request, VersionGuard)
+    record, items = await _association_view(request, user, store, investigation_id, body.expected_version)
+    manifest = {'schema_version': 1, 'content': record.content.model_dump(), 'lifecycle': record.lifecycle,
+                'evidence': [{key: value for key, value in item.items() if key != 'proof'} for item in items]}
+    snapshot_id = await _investigation_call(store.snapshot, user.id, investigation_id, body.expected_version, 'report', manifest)
+    return {'id': snapshot_id, 'investigation_id': record.id, 'version': record.version, **manifest}
+
+
+@router.get('/local-investigations/{investigation_id}/snapshots/{snapshot_id}')
+async def get_investigation_snapshot(investigation_id: InvestigationId, snapshot_id: InvestigationId,
+                                     request: Request, user=Depends(get_current_user)):
+    store = _evidence_store(request, user)
+    await _association_view(request, user, store, investigation_id)
+    return await _investigation_call(store.get_snapshot, user.id, investigation_id, snapshot_id)
+
+
+@router.post('/local-investigations/{investigation_id}/historical-analysis')
+async def analyze_saved_investigation(investigation_id: InvestigationId, request: Request, user=Depends(get_current_user)):
+    store = _evidence_store(request, user)
+    body = await _investigation_body(request, AnalysisSelection)
+    state = _require_local_viewer(request, user)
+    lock = getattr(state, 'historical_comparison_lock', None)
+    if lock is None:
+        lock = state.historical_comparison_lock = asyncio.Lock()
+    if lock.locked():
+        raise HTTPException(409, 'A historical comparison is already running.', headers={'X-Error-Code': 'HISTORICAL_BUSY'})
+
+    async with lock:
+        record, rows = await _investigation_call(store.view, user.id, investigation_id)
+        await _investigation_call(store._guard, record, body.expected_version)
+        by_id = {item['id']: item for item in rows}
+        sides = []
+        for role, selected in [('current', body.current), ('historical', body.historical)]:
+            side = []
+            for pick in selected:
+                item = by_id.get(pick.id)
+                if item is None or item['role'] != role or item['version'] != pick.version or item['verification'] != 'verified':
+                    raise HTTPException(409, 'Selected evidence association is unavailable or changed.')
+                side.append(item)
+            sides.append(side)
+        combined = sides[0] + sides[1]
+        corpus = _owned_knowledge(request, user)
+
+        def read_selected():
+            if _owned_knowledge(request, user) is not corpus:
+                raise HTTPException(409, 'Local knowledge changed during analysis.')
+            return _resolve_associations(corpus, user.id, combined)
+
+        proofs, failures = read_selected()
+        if failures:
+            await _investigation_call(store.withdraw, user.id, investigation_id, record.version, failures)
+            raise HTTPException(409, 'Selected investigation evidence changed.')
+        items = [[proofs[item['id']] for item in side] for side in sides]
+        if not any(passage_identity(first['reference']) != passage_identity(second['reference'])
+                   for first in items[0] for second in items[1]):
+            raise HTTPException(422, 'Select different passages to compare the two roles.')
+        model_router, model = _local_review_model(state, body.model)
+        content = record.content
+        context = ComparisonContext(title=content.title, problem=content.problem, equipment=content.equipment or '',
+                                    description=content.description or '', symptoms=content.symptoms or '')
+        prompt_body = InvestigationComparison.model_construct(context=context)
+        try:
+            prompt, maps = comparison_request(prompt_body, *items, model)
+        except ComparisonLimit:
+            raise HTTPException(422, 'The selected excerpts or reported context exceed the comparison limit.',
+                                headers={'X-Error-Code': 'HISTORICAL_LIMIT'}) from None
+        manifest = {'schema_version': 1, 'context': context.model_dump(), 'model': body.model,
+                    'current': [item.model_dump() for item in body.current],
+                    'historical': [item.model_dump() for item in body.historical]}
+        snapshot_id = await _investigation_call(store.snapshot, user.id, investigation_id, record.version, 'analysis',
+                                                manifest, body.request_id)
+        changed = {}
+
+        def revalidate():
+            fresh, failures = read_selected()
+            if fresh != proofs or failures:
+                changed.update(failures)
+                raise HTTPException(409, 'Selected investigation evidence changed.')
+
+        async def before_dispatch():
+            current = await _investigation_call(store.get, user.id, investigation_id)
+            await _investigation_call(store._guard, current, record.version)
+
+        try:
+            response = await _run_local_review(request, body.model, model_router, prompt, revalidate,
+                                               before_dispatch=before_dispatch)
+            try:
+                if response.provider != 'ollama' or response.model != model:
+                    raise ValueError('Unexpected model identity.')
+                suggestions = comparison_suggestions(response.content, maps)
+            except (ValueError, AttributeError, TypeError, RecursionError):
+                raise HTTPException(502, 'The comparison could not be grounded in both evidence roles.') from None
+            role_ids = [{tuple(passage_identity(item['reference'])): item['id'] for item in side} for side in sides]
+            persisted = []
+            for suggestion in suggestions:
+                saved = {key: value for key, value in suggestion.items() if key not in ('current', 'historical')}
+                for index, role in enumerate(('current', 'historical')):
+                    saved[role] = [role_ids[index][passage_identity(hit['reference'])] for hit in suggestion[role]]
+                persisted.append(saved)
+            await _investigation_call(store.analysis_event, user.id, investigation_id, record.version, snapshot_id,
+                                      'analysis_completed', {'suggestions': persisted})
+        except HTTPException as exc:
+            if changed:
+                try:
+                    await _investigation_call(store.withdraw, user.id, investigation_id, record.version, changed)
+                except HTTPException:
+                    pass
+            await _investigation_call(store.analysis_event, user.id, investigation_id, record.version, snapshot_id,
+                                      'analysis_failed', {'status': exc.status_code})
+            raise
+        return {'version': record.version, 'snapshot_id': snapshot_id, 'request_id': body.request_id,
+                'model': body.model, 'suggestions': suggestions}
+
+
+def _selected_review_evidence(request, user, corpus, references, locations, *, error_code=None):
+    headers = {'X-Error-Code': error_code} if error_code else None
+    if _owned_knowledge(request, user) is not corpus:
+        raise HTTPException(409, 'Local knowledge changed during analysis.', headers=headers)
+    try:
+        resolved = corpus.inspect_registered_evidence(user.id, references)
+    except PermissionError:
+        raise HTTPException(403, 'Local knowledge corpus unavailable.') from None
+    if len(resolved) != len(references) or any(
+        item is None or selected_location(item['citation']) != location.model_dump(exclude_none=True)
+        for item, location in zip(resolved, locations)
+    ):
+        raise HTTPException(409, 'Selected investigation evidence changed or is unavailable.', headers=headers)
+    return resolved
+
+
+@router.post("/local-knowledge/investigation/historical-comparison/analyze")
+async def analyze_historical_comparison(request: Request, user=Depends(get_current_user)):
+    corpus = _owned_knowledge(request, user)
+    payload = await _read_knowledge_upload(request, MAX_COMPARISON_BODY, 'The historical comparison request is too large.')
+    try:
+        body = InvestigationComparison.model_validate(strict_json_loads(payload))
+    except (ValueError, RecursionError):
+        raise HTTPException(422, 'Provide valid current context and one to six distinct passages per role.') from None
+
+    state = request.app.state
+    lock = getattr(state, 'historical_comparison_lock', None)
+    if lock is None:
+        lock = state.historical_comparison_lock = asyncio.Lock()
+    if lock.locked():
+        raise HTTPException(409, 'A historical comparison is already running.', headers={'X-Error-Code': 'HISTORICAL_BUSY'})
+
+    def read_selected():
+        return tuple(_selected_review_evidence(request, user, corpus, side.references, side.locations,
+                                               error_code='HISTORICAL_EVIDENCE_CHANGED')
+                     for side in (body.current, body.historical))
+
+    async with lock:
+        model_router, model = _local_review_model(state, body.model)
+        items = read_selected()
+        if not any(passage_identity(current['reference']) != passage_identity(historical['reference'])
+                   for current in items[0] for historical in items[1]):
+            raise HTTPException(422, 'Select different passages to compare the two evidence roles.')
+        try:
+            prompt, maps = comparison_request(body, *items, model)
+        except ComparisonLimit:
+            raise HTTPException(422, 'Shorten the reported context or select fewer or shorter passages.',
+                                headers={'X-Error-Code': 'HISTORICAL_LIMIT'}) from None
+
+        def revalidate():
+            if read_selected() != items:
+                raise HTTPException(409, 'Selected investigation evidence changed during analysis.',
+                                    headers={'X-Error-Code': 'HISTORICAL_EVIDENCE_CHANGED'})
+
+        response = await _run_local_review(request, body.model, model_router, prompt, revalidate)
+        try:
+            if response.provider != 'ollama' or response.model != model:
+                raise ValueError('Unexpected model identity.')
+            suggestions = comparison_suggestions(response.content, maps)
+        except (ValueError, AttributeError, TypeError, RecursionError):
+            raise HTTPException(502, 'The local response could not be grounded in both selected evidence roles.',
+                                headers={'X-Error-Code': 'HISTORICAL_INVALID'}) from None
+        return JSONResponse({'version': 1, 'request_id': body.request_id, 'model': body.model, 'suggestions': suggestions},
+                            headers={'Cache-Control': 'no-store'})
+
+
+@router.post("/local-knowledge/investigation/conclusions/analyze")
+async def analyze_investigation_conclusions(request: Request, user=Depends(get_current_user)):
+    corpus = _owned_knowledge(request, user)
+    payload = await _read_knowledge_upload(request, MAX_CONCLUSION_BODY, 'The investigation suggestion request is too large.')
+    try:
+        body = ConclusionAnalysis.model_validate(strict_json_loads(payload))
+    except (ValueError, RecursionError):
+        raise HTTPException(422, 'Provide valid investigation context and up to six distinct confirmed passages.') from None
+
+    state = request.app.state
+    lock = getattr(state, 'conclusion_analysis_lock', None)
+    if lock is None:
+        lock = state.conclusion_analysis_lock = asyncio.Lock()
+    if lock.locked():
+        raise HTTPException(409, 'An investigation suggestion request is already running.',
+                            headers={'X-Error-Code': 'CONCLUSION_BUSY'})
+
+    def read_selected():
+        return _selected_review_evidence(request, user, corpus, body.references, body.locations)
+
+    async with lock:
+        model_router, model = _local_review_model(state, body.model)
+        items = read_selected()
+
+        def revalidate():
+            if read_selected() != items:
+                raise HTTPException(409, 'Selected investigation evidence changed during analysis.')
+
+        try:
+            prompt, evidence, reported = conclusion_request(body, items, model)
+        except ConclusionLimit:
+            raise HTTPException(422, 'Shorten the reported context or select fewer or shorter passages.',
+                                headers={'X-Error-Code': 'CONCLUSION_LIMIT'}) from None
+        response = await _run_local_review(request, body.model, model_router, prompt, revalidate)
+        try:
+            if response.provider != 'ollama' or response.model != model:
+                raise ValueError('Unexpected model identity.')
+            suggestions = conclusion_suggestions(response.content, evidence, reported)
+        except (ValueError, AttributeError, TypeError, RecursionError):
+            raise HTTPException(502, 'The local response could not be grounded in the selected context.',
+                                headers={'X-Error-Code': 'CONCLUSION_INVALID'}) from None
+        return JSONResponse({'version': 1, 'request_id': body.request_id, 'model': body.model, 'suggestions': suggestions},
+                            headers={'Cache-Control': 'no-store'})
+
+
+@router.post("/local-knowledge/consistency/analyze")
+async def analyze_consistency(request: Request, user=Depends(get_current_user)):
+    corpus = _owned_knowledge(request, user)
+    payload = await _read_knowledge_upload(request, MAX_ANALYSIS_BODY, 'The comparison request is too large.')
+    try:
+        body = ConsistencyAnalysis.model_validate_json(payload)
+    except ValueError:
+        raise HTTPException(422, 'Select up to three entries with verified passages from two different documents each and at most twelve references total.') from None
+
+    state = request.app.state
+    lock = getattr(state, 'consistency_analysis_lock', None)
+    if lock is None:
+        lock = state.consistency_analysis_lock = asyncio.Lock()
+    if lock.locked():
+        raise HTTPException(409, 'A comparison analysis is running.', headers={'X-Error-Code': 'CONSISTENCY_BUSY'})
+
+    references = [ref for entry in body.entries for ref in entry.references]
+
+    def read_selected():
+        if _owned_knowledge(request, user) is not corpus:
+            raise HTTPException(409, 'Local knowledge changed during analysis.')
+        try:
+            resolved = corpus.inspect_registered_evidence(user.id, references)
+        except PermissionError:
+            raise HTTPException(403, 'Local knowledge corpus unavailable.') from None
+        if any(item is None for item in resolved):
+            raise HTTPException(409, 'Comparison evidence changed or is unavailable.')
+        return resolved
+
+    async with lock:
+        items = read_selected()
+
+        def revalidate():
+            if read_selected() != items:
+                raise HTTPException(409, 'Comparison evidence changed during analysis.')
+
+        model_router, model = _local_review_model(state, body.model)
+        try:
+            prompt, lookup = consistency_request(body.entries, items, model)
+        except ConsistencyLimit as exc:
+            raise HTTPException(422, str(exc), headers={'X-Error-Code': 'CONSISTENCY_LIMIT'}) from None
+        response = await _run_local_review(request, body.model, model_router, prompt, revalidate)
+        try:
+            if response.provider != 'ollama' or response.model != model:
+                raise ValueError('Unexpected model identity.')
+            findings = consistency_findings(lookup, response.content)
+        except (ValueError, TypeError, AttributeError, RecursionError):
+            raise HTTPException(502, 'The local response could not be grounded in the comparison.',
+                                headers={'X-Error-Code': 'CONSISTENCY_INVALID'}) from None
+        return JSONResponse({'model': body.model, 'findings': findings}, headers={'Cache-Control': 'no-store'})
 
 
 async def _read_local_media(request, lock, limit, label, worker_fn, *args):
@@ -336,7 +1012,7 @@ def _provider_error(exc):
     return {
         "Model provider unavailable": "OLLAMA_UNAVAILABLE",
         "Selected model is unavailable": "MODEL_UNAVAILABLE",
-        "Model request timed out": "MODEL_TIMEOUT",
+        MODEL_TIMEOUT_MESSAGE: "MODEL_TIMEOUT",
         "Model response interrupted": "MODEL_INCOMPLETE",
         "Incomplete model response": "MODEL_INCOMPLETE",
         "Invalid model response": "MODEL_INCOMPLETE",
@@ -423,6 +1099,29 @@ class LocalChatRun:
             if self.started:
                 self.task.cancel()
 
+    async def stop_if_disconnected(self, receive):
+        while (await receive())["type"] != "http.disconnect":
+            pass
+        self.stop("interrupted")
+
+    async def wait_for_completion(self, receive):
+        try:
+            async with anyio.create_task_group() as group:
+                group.start_soon(self.stop_if_disconnected, receive)
+                try:
+                    await asyncio.shield(self.task)
+                finally:
+                    group.cancel_scope.cancel()
+        finally:
+            await self.finish_observation()
+
+    async def finish_observation(self):
+        self.detach()
+        self.stop("interrupted")
+        # Cleanup can run while the response's cancellation scope is already cancelled.
+        with anyio.CancelScope(shield=True):
+            await asyncio.shield(self.task)
+
     async def check_model(self, model, capability='chat'):
         await health.refresh_local_inventory(self.app_state)
         self.check_access()
@@ -488,6 +1187,22 @@ class LocalChatRun:
                 self.detach()
             else:
                 self.queue.put_nowait(None)
+
+
+class LocalChatStreamingResponse(StreamingResponse):
+    """Tie local generation to the response even when no tokens are being sent."""
+
+    def __init__(self, run: LocalChatRun):
+        self.run = run
+        super().__init__(run.events(), media_type="text/event-stream", headers=_STREAM_HEADERS)
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        except ClientDisconnect:
+            pass
+        finally:
+            await self.run.finish_observation()
 
 
 class LocalChatRuns:
@@ -829,8 +1544,8 @@ async def submit_local_chat(body, request, engine, model_router, *, clarificatio
                            answer_only=bool(intake and intake.answer_only))
         runs.start(run, body.message, model)
         if body.stream:
-            return StreamingResponse(run.events(), media_type="text/event-stream", headers=_STREAM_HEADERS)
-        await asyncio.shield(run.task)
+            return LocalChatStreamingResponse(run)
+        await run.wait_for_completion(request.receive)
         try:
             run.check_access()
             record = memory.read_local_turn(session_id, identity, turn_id)

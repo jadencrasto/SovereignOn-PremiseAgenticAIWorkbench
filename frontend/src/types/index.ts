@@ -17,6 +17,7 @@ export interface ToolEvent {
   arguments?: Record<string, string>;
   success?: boolean;
   summary?: string;
+  invocation_id?: string;
 }
 
 // Phase 5: Image attachment (client-side, no base64 in API responses)
@@ -121,6 +122,11 @@ export interface ChatMessage {
   withheld?: boolean;
   localTurn?: LocalTurnState;
   localPreview?: boolean;
+  checkingLocalOutcome?: boolean;
+  clientInterrupted?: boolean;
+  savedTask?: { status: string; approvalStates: string[] };
+  activityFromHistory?: boolean;
+  localActivity?: { stage: 'accepted' | NonNullable<ChatMessage['localAgentStatus']>; tool?: ChatMessage['localSelectedTool'] }[];
   numericSourceTurn?: number;
   numericSecondarySourceTurn?: number;
   localAgentStatus?: 'planning' | 'tool_selected' | 'analyzing_image' | 'drafting' | 'retrieving_evidence' | 'comparing_evidence' | 'awaiting_model';
@@ -344,14 +350,14 @@ export interface HealthResponse {
 
 export interface ToolInfo {
   name: string;
-  description: string;
-  category: string;
-  input_schema: Record<string, any>;
-  read_only: boolean;
-  requires_confirmation: boolean;
-  requires_approval: boolean;   // Phase 6
-  risk_level: string;           // Phase 6: 'low' | 'medium' | 'high'
-  enabled: boolean;
+  description?: string;
+  category?: string;
+  input_schema?: Record<string, unknown>;
+  read_only?: boolean;
+  requires_confirmation?: boolean;
+  requires_approval?: boolean;
+  risk_level?: 'low' | 'medium' | 'high';
+  enabled?: boolean;
   availability?: 'blocked' | 'disabled' | 'unknown';
   availability_reason?: string | null;
 }
@@ -423,24 +429,41 @@ export interface ApprovalRequest {
   resolved_at?: string | null;
 }
 
-export interface TaskSummary {
+export interface TaskAction {
+  available: boolean;
+  reason: 'available' | 'permission_denied' | 'terminal_state' | 'incompatible_state' | 'content_unverified';
+}
+
+export interface TaskMetadata {
+  metadata_state?: 'available';
+  disclosure?: {
+    request: 'withheld'; session: 'withheld';
+    plan: 'withheld' | 'absent'; result: 'withheld' | 'absent'; error: 'withheld' | 'absent';
+    reason: 'content_unverified';
+  };
+  actions?: { cancel: TaskAction; approve: TaskAction; resume: TaskAction };
+}
+
+export interface TaskSummary extends TaskMetadata {
   task_id: string;
   session_id: string;
   user_request: string;
   status: string;
-  step_count: number;
-  completed_steps: number;
+  step_count: number | null;
+  completed_steps: number | null;
   created_at: string;
   updated_at: string;
   completed_at?: string | null;
 }
 
-export interface TaskDetail {
+export interface TaskDetail extends TaskMetadata {
   task_id: string;
   session_id: string;
   user_request: string;
   plan?: AgentPlan | null;
   current_step_idx: number;
+  step_count?: number | null;
+  completed_steps?: number | null;
   status: string;
   result?: string | null;
   error?: string | null;

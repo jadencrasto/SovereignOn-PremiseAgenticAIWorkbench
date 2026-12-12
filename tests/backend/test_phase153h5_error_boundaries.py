@@ -68,7 +68,7 @@ async def test_vision_resolution_error_does_not_emit_exception(tmp_path):
 @pytest.mark.asyncio
 async def test_knowledge_graph_service_error_not_disclosed():
     service = MagicMock()
-    service.get_full_graph.side_effect = RuntimeError(SECRET)
+    service.topology_available.side_effect = RuntimeError(SECRET)
     state = SimpleNamespace(settings=SimpleNamespace(auth_enabled=True, app_env='development',
                             allow_legacy_kg_fallback=False), graph_service=service)
     request = SimpleNamespace(app=SimpleNamespace(state=state), headers={})

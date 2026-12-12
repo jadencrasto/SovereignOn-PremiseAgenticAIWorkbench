@@ -37,6 +37,10 @@ def validate_profile(cfg: Settings) -> None:
         raise ValueError("local_dev requires a numeric loopback backend address and a valid port.")
     if not 1 <= cfg.model_timeout_seconds <= 300:
         raise ValueError("local_dev requires a model timeout between 1 and 300 seconds.")
+    if type(cfg.model_stream_idle_timeout_seconds) is not int or not 1 <= cfg.model_stream_idle_timeout_seconds <= 300:
+        raise ValueError("local_dev requires model_stream_idle_timeout_seconds to be an integer between 1 and 300 seconds.")
+    if type(cfg.model_stream_max_duration_seconds) is not int or not 1 <= cfg.model_stream_max_duration_seconds <= 300:
+        raise ValueError("local_dev requires model_stream_max_duration_seconds to be an integer between 1 and 300 seconds.")
     loopback_tags_url(cfg.ollama_base_url)
 
 
@@ -55,6 +59,8 @@ def runtime_settings(requested: Settings, root: Path, *, history_db: Path | None
         ollama_base_url=loopback_tags_url(requested.ollama_base_url).removesuffix("/api/tags"),
         ollama_default_model=requested.ollama_default_model,
         model_timeout_seconds=requested.model_timeout_seconds,
+        model_stream_idle_timeout_seconds=requested.model_stream_idle_timeout_seconds,
+        model_stream_max_duration_seconds=requested.model_stream_max_duration_seconds,
         upload_dir=root / "uploads",
         log_dir=root / "logs",
         sandbox_dir=root / "sandbox",

@@ -1,5 +1,37 @@
 import type { StreamChunkPayload, StreamErrorInfo, ToolEvent } from '../types';
 
+type SessionEndReason = 'unauthorized' | 'password_changed';
+const sessionEndListeners = new Set<(reason: SessionEndReason) => void>();
+let sessionScope = 0;
+let sessionObserved = false;
+
+export function advanceSessionScope() {
+  sessionScope++;
+  sessionObserved = false;
+}
+
+export function observeSession() {
+  sessionObserved = true;
+}
+
+export function onSessionEnded(listener: (reason: SessionEndReason) => void) {
+  sessionEndListeners.add(listener);
+  return () => { sessionEndListeners.delete(listener); };
+}
+
+export async function sessionFetch(url: string, options?: RequestInit, endOnSuccess = false) {
+  const scope = sessionScope;
+  const observing = sessionObserved;
+  const response = await fetch(url, options);
+  if (observing && scope === sessionScope && (response.status === 401 || (endOnSuccess && response.ok))) {
+    advanceSessionScope();
+    for (const listener of sessionEndListeners) {
+      listener(response.status === 401 ? 'unauthorized' : 'password_changed');
+    }
+  }
+  return response;
+}
+
 export class ApiError extends Error {
   status: number;
   data: any;
@@ -14,6 +46,8 @@ export class ApiError extends Error {
   }
 }
 
+const SIGN_IN_AGAIN = 'Your session ended. Sign in again.';
+
 export async function apiRequest<T>(
   url: string,
   options: RequestInit = {}
@@ -27,7 +61,7 @@ export async function apiRequest<T>(
     defaultHeaders['Content-Type'] = 'application/json';
   }
 
-  const response = await fetch(url, {
+  const response = await sessionFetch(url, {
     ...options,
     credentials: options.credentials ?? 'include',
     headers: {
@@ -37,6 +71,9 @@ export async function apiRequest<T>(
   });
 
   if (!response.ok) {
+    if (response.status === 401) {
+      throw new ApiError(SIGN_IN_AGAIN, 401, null, response.headers?.get('X-Error-Code') ?? undefined);
+    }
     let errorDetail = `Request failed with status ${response.status}`;
     let errorData = null;
     try {
@@ -56,6 +93,7 @@ export async function apiRequest<T>(
 }
 
 async function streamErrorMessage(response: Response): Promise<string> {
+  if (response.status === 401) return SIGN_IN_AGAIN;
   try {
     const error = await response.json();
     if (typeof error?.detail === 'string' && error.detail.trim()) return error.detail;
@@ -88,7 +126,7 @@ export async function streamSSE(
   signal?: AbortSignal,
   localIdentity?: { session_id: string; turn_id: string; attempt: number; image_id?: string },
 ): Promise<void> {
-  const response = await fetch(url, {
+  const response = await sessionFetch(url, {
     method: 'POST',
     credentials: 'include',
     headers: {
@@ -274,7 +312,7 @@ export async function streamSSEFromFormData(
   },
   signal?: AbortSignal
 ): Promise<void> {
-  const response = await fetch(url, {
+  const response = await sessionFetch(url, {
     method: 'POST',
     credentials: 'include',
     headers: {

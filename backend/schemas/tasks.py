@@ -9,7 +9,7 @@ task management, plan display, and approval workflows.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Literal
 from pydantic import BaseModel, Field
 
 
@@ -42,7 +42,33 @@ class AgentPlanSchema(BaseModel):
 # Task schemas
 # ---------------------------------------------------------------------------
 
-class TaskSchema(BaseModel):
+class TaskAction(BaseModel):
+    available: bool = False
+    reason: Literal['available', 'permission_denied', 'terminal_state', 'incompatible_state', 'content_unverified']
+
+
+class TaskActions(BaseModel):
+    cancel: TaskAction
+    approve: TaskAction = Field(default_factory=lambda: TaskAction(reason='content_unverified'))
+    resume: TaskAction = Field(default_factory=lambda: TaskAction(reason='content_unverified'))
+
+
+class TaskDisclosure(BaseModel):
+    request: Literal['withheld'] = 'withheld'
+    session: Literal['withheld'] = 'withheld'
+    plan: Literal['withheld', 'absent']
+    result: Literal['withheld', 'absent']
+    error: Literal['withheld', 'absent']
+    reason: Literal['content_unverified'] = 'content_unverified'
+
+
+class TaskMetadata(BaseModel):
+    metadata_state: Literal['available'] = 'available'
+    disclosure: TaskDisclosure
+    actions: TaskActions
+
+
+class TaskSchema(TaskMetadata):
     """Full task detail, as returned by GET /api/tasks/{task_id}."""
     task_id: str
     session_id: str
@@ -55,16 +81,18 @@ class TaskSchema(BaseModel):
     created_at: str
     updated_at: str
     completed_at: Optional[str] = None
+    step_count: Optional[int] = None
+    completed_steps: Optional[int] = None
 
 
-class TaskSummarySchema(BaseModel):
+class TaskSummarySchema(TaskMetadata):
     """Compact task summary for list responses."""
     task_id: str
     session_id: str
     user_request: str
     status: str
-    step_count: int = 0
-    completed_steps: int = 0
+    step_count: Optional[int] = None
+    completed_steps: Optional[int] = None
     created_at: str
     updated_at: str
     completed_at: Optional[str] = None

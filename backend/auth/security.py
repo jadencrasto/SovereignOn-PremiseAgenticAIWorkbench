@@ -81,6 +81,10 @@ def generate_session_token() -> str:
     return secrets.token_urlsafe(32)
 
 
+class CredentialsChangedError(Exception):
+    """Credentials verified by login are no longer current."""
+
+
 class SessionManager:
     """Manages session creation, sliding idle timeout, and absolute expiration."""
 
@@ -94,7 +98,9 @@ class SessionManager:
         self._idle_timeout_seconds = idle_timeout_seconds
         self._absolute_timeout_seconds = absolute_timeout_seconds
 
-    def create_session(self, user_id: str) -> Tuple[str, SessionData]:
+    def create_session(
+        self, user_id: str, *, expected_password_hash: Optional[str] = None,
+    ) -> Tuple[str, SessionData]:
         """Create a new session and return (raw_token, session_data)."""
         raw_token = generate_session_token()
         token_hash = hash_token(raw_token)
@@ -110,7 +116,8 @@ class SessionManager:
             last_seen_at=now_iso,
             expires_at=expires_at,
         )
-        self._store.save_session(session)
+        if not self._store.save_session(session, expected_password_hash=expected_password_hash):
+            raise CredentialsChangedError
         return raw_token, session
 
     def validate_session(self, raw_token: str) -> Optional[SessionData]:
@@ -133,7 +140,7 @@ class SessionManager:
             created_at = datetime.fromisoformat(session.created_at)
             if now > created_at + timedelta(seconds=self._absolute_timeout_seconds):
                 self._store.delete_session(token_hash)
-                logger.info("Session %s expired (absolute timeout)", token_hash[:8])
+                logger.info("Session expired (absolute timeout)")
                 return None
         except Exception:
             return None
@@ -143,14 +150,15 @@ class SessionManager:
             expires_at = datetime.fromisoformat(session.expires_at)
             if now > expires_at:
                 self._store.delete_session(token_hash)
-                logger.info("Session %s expired (idle timeout)", token_hash[:8])
+                logger.info("Session expired (idle timeout)")
                 return None
         except Exception:
             return None
 
         # Slide idle timeout forward
         new_expires_at = (now + timedelta(seconds=self._idle_timeout_seconds)).isoformat()
-        self._store.touch_session(token_hash, now.isoformat(), new_expires_at)
+        if not self._store.touch_session(token_hash, now.isoformat(), new_expires_at):
+            return None
         session.last_seen_at = now.isoformat()
         session.expires_at = new_expires_at
 

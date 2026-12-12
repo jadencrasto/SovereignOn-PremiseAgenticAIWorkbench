@@ -57,6 +57,13 @@ function mount(api, callbacks = {}) {
     compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
   }).outputText;
   const mod = new Module(file, module);
+  const workflowFile = path.resolve(__dirname, '../src/api/workflows.ts');
+  const workflowMod = new Module(workflowFile, module);
+  class ApiError extends Error {}
+  workflowMod.require = () => ({ ApiError });
+  workflowMod._compile(ts.transpileModule(fs.readFileSync(workflowFile, 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS },
+  }).outputText, workflowFile);
   const jsx = (type, props) => ({ type, props });
   const defaults = {
     listWorkflows: async () => ({ workflows: [item], next_offset: null }),
@@ -64,7 +71,8 @@ function mount(api, callbacks = {}) {
     workflowDownload: (_, row) => `/drafts/${row.id}/download?revision=${row.revision}`,
   };
   mod.require = name => name === 'react' ? react : name === 'react/jsx-runtime'
-    ? { jsx, jsxs: jsx, Fragment: 'fragment' } : { ...defaults, ...api };
+    ? { jsx, jsxs: jsx, Fragment: 'fragment' } : name === '../../api/client'
+      ? { ApiError } : { ...workflowMod.exports, ...defaults, ...api };
   new Function('module', 'exports', 'require', 'window', compiled)(mod, mod.exports, mod.require, window);
   const props = { refreshKey: 0, ...callbacks };
   const render = () => {
@@ -126,7 +134,7 @@ test('reopening exposes exact draft revision access and refresh withdraws stale 
   detail = { ...completed, dependencies_current: false, drafts: [{ ...draft, stale: true, downloadable: false }] };
   view.focus();
   tree = await view.reconcile();
-  assert.match(label(tree), /Evidence has changed or was removed/);
+  assert.match(label(tree), /could not confirm the current workflow dependencies/);
   assert.equal(children(tree).some(node => node.type === 'a'), false);
   click(tree, 'Open conversation');
   await tick();
@@ -154,6 +162,48 @@ test('continuation and retry recheck server state before issuing navigation or e
   click(tree, 'Retry workflow');
   await tick();
   assert.equal(opens[1][1], 'retry');
+});
+
+test('L30.2 distinguishes denied and unknown eligibility from an admitted local retry', async () => {
+  let detail = { ...completed, state: 'interrupted', attempt: 2, plan_revision: 3, steps: [],
+    can_resume: false, can_retry: false, dependencies_current: false };
+  const view = mount({ readWorkflow: async () => detail });
+  click(await view.reconcile(), item.objective);
+  let tree = await view.reconcile();
+  assert.match(label(tree), /Saved attempt 2.*Plan revision 3/);
+  assert.match(label(tree), /server reports no continuation or retry/i);
+  assert.match(label(tree), /No workflow checkpoint was reported/);
+  assert.equal(button(tree, 'Continue clarification'), undefined);
+  assert.equal(button(tree, 'Retry workflow'), undefined);
+
+  detail = { ...detail, can_resume: undefined, can_retry: 'true' };
+  view.focus();
+  tree = await view.reconcile();
+  assert.match(label(tree), /eligibility is unconfirmed/);
+  assert.equal(button(tree, 'Retry workflow'), undefined);
+
+  detail = { ...detail, can_resume: false, can_retry: true, dependencies_current: true, steps: ['retrieve'] };
+  view.focus();
+  tree = await view.reconcile();
+  assert.match(label(tree), /local retry as a new attempt/);
+  assert.match(label(tree), /Source evidence retrieved/);
+  assert.ok(button(tree, 'Retry workflow'));
+});
+
+test('L30.2 rejects different identities and stale revisions or attempts during action refresh', async () => {
+  const original = { ...completed, state: 'waiting_clarification', plan_revision: 1, can_resume: true };
+  for (const change of [{ session_id: 'other-conversation' }, { id: 'other-workflow' }, { plan_revision: 2 }, { attempt: 2 }]) {
+    let detail = original;
+    const opens = [];
+    const view = mount({ readWorkflow: async () => detail }, { onOpen: async (...args) => opens.push(args) });
+    click(await view.reconcile(), item.objective);
+    const tree = await view.reconcile();
+    detail = { ...detail, ...change };
+    click(tree, 'Continue clarification');
+    await tick();
+    assert.equal(opens.length, 0);
+    assert.match(label(view.render()), /workflow could not be verified|workflow changed/i);
+  }
 });
 
 test('reuse prepares a separate task for review with explicitly selected sources', async () => {

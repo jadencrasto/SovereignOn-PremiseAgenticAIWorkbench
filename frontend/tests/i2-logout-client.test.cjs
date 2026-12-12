@@ -4,7 +4,10 @@ const fs = require('node:fs'), path = require('node:path'), Module = require('no
 const ts = require('typescript');
 const filename = path.resolve(__dirname, '../src/api/auth.ts');
 const js = ts.transpileModule(fs.readFileSync(filename, 'utf8'), {compilerOptions:{module:ts.ModuleKind.CommonJS}}).outputText;
-const mod = new Module(filename, module); mod.filename=filename; mod.paths=Module._nodeModulePaths(path.dirname(filename)); mod._compile(js, filename);
+const mod = new Module(filename, module); mod.filename=filename; mod.paths=Module._nodeModulePaths(path.dirname(filename));
+const originalRequire = mod.require.bind(mod);
+mod.require = name => name === './client' ? { sessionFetch: (...args) => fetch(...args) } : originalRequire(name);
+mod._compile(js, filename);
 test('logout confirms success and surfaces server or transport failures', async () => {
   const original = global.fetch;
   try {

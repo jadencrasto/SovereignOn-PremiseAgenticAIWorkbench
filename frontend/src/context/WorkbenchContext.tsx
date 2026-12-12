@@ -6,13 +6,24 @@ import type {
   DocumentItem,
 } from '../types';
 import { checkHealth, fetchCapabilities, checkModelInference, checkVisionInference } from '../api/health';
-import { permitsCapability, type CapabilityReport } from '../api/capabilities';
+import { InvalidCapabilityReportError, permitsCapability, type CapabilityReport } from '../api/capabilities';
+import { ApiError } from '../api/client';
 import { fetchDocuments } from '../api/documents';
 
 interface Toast {
   id: string;
   type: 'success' | 'error' | 'info';
   message: string;
+}
+
+export type CapabilityRequestError = 'timeout' | 'unauthorized' | 'forbidden' | 'invalid' | 'unreachable';
+
+function capabilityRequestError(error: unknown): CapabilityRequestError {
+  if (error instanceof ApiError && error.status === 401) return 'unauthorized';
+  if (error instanceof ApiError && error.status === 403) return 'forbidden';
+  if (error instanceof InvalidCapabilityReportError || error instanceof SyntaxError) return 'invalid';
+  if (error instanceof Error && error.name === 'TimeoutError') return 'timeout';
+  return 'unreachable';
 }
 
 interface WorkbenchContextType {
@@ -25,6 +36,7 @@ interface WorkbenchContextType {
   isBackendConnected: boolean;
   refreshCapabilities: (checkOllama?: boolean) => Promise<void>;
   isCheckingHealth: boolean;
+  capabilityError: CapabilityRequestError | null;
   refreshHealth: () => Promise<void>;
   
   // Model state
@@ -83,8 +95,17 @@ export const WorkbenchProvider: React.FC<{ children: ReactNode }> = ({ children 
   const [runProfile, setRunProfile] = useState<CapabilityReport['run_profile']>();
   const [historyRetention, setHistoryRetention] = useState<CapabilityReport['history_retention']>();
   const isBackendConnected = permitsCapability(capabilities, "backend");
-  const healthRequest = useRef(false);
+  const capabilityRequest = useRef<AbortController | null>(null);
+  const healthRequest = useRef<AbortController | null>(null);
   const [isCheckingHealth, setIsCheckingHealth] = useState<boolean>(true);
+  const [capabilityError, setCapabilityError] = useState<CapabilityRequestError | null>(null);
+
+  useEffect(() => () => {
+    capabilityRequest.current?.abort();
+    capabilityRequest.current = null;
+    healthRequest.current?.abort();
+    healthRequest.current = null;
+  }, []);
 
   const defaultModel = capabilities?.models.default_chat.id ?? '';
   const availableModels = capabilities?.chat_models ?? [];
@@ -134,29 +155,43 @@ export const WorkbenchProvider: React.FC<{ children: ReactNode }> = ({ children 
   }, []);
 
   const refreshCapabilities = useCallback(async (checkOllama = false) => {
-    if (healthRequest.current) return;
-    healthRequest.current = true;
+    if (capabilityRequest.current) return;
+    const controller = new AbortController();
+    capabilityRequest.current = controller;
     setIsCheckingHealth(true);
+    setCapabilityError(null);
     try {
-      const report = await fetchCapabilities(checkOllama, selectedModel, visionSelection);
+      const report = await fetchCapabilities(checkOllama, modelSelection, visionSelection, controller.signal);
+      if (controller.signal.aborted) return;
       setRunProfile(report.run_profile);
       setHistoryRetention(report.history_retention);
       setCapabilities(report);
-    } catch {
+    } catch (error) {
+      if (controller.signal.aborted) return;
       setCapabilities(null);
+      setCapabilityError(capabilityRequestError(error));
       if (checkOllama) addToast('error', 'The Ollama check could not be completed. Retry when the backend is ready.');
     } finally {
-      healthRequest.current = false;
-      setIsCheckingHealth(false);
+      if (capabilityRequest.current === controller) {
+        capabilityRequest.current = null;
+        setIsCheckingHealth(false);
+      }
     }
-  }, [addToast, selectedModel, visionSelection]);
+  }, [addToast, modelSelection, visionSelection]);
 
   const refreshHealth = useCallback(async () => {
-    await refreshCapabilities();
+    if (healthRequest.current) return;
+    const controller = new AbortController();
+    healthRequest.current = controller;
     try {
-      setHealth(await checkHealth());
+      await refreshCapabilities();
+      if (controller.signal.aborted) return;
+      const report = await checkHealth(controller.signal);
+      if (!controller.signal.aborted) setHealth(report);
     } catch {
-      setHealth(null);
+      if (!controller.signal.aborted) setHealth(null);
+    } finally {
+      if (healthRequest.current === controller) healthRequest.current = null;
     }
   }, [refreshCapabilities]);
 
@@ -164,21 +199,30 @@ export const WorkbenchProvider: React.FC<{ children: ReactNode }> = ({ children 
 
   const checkSelectedInference = useCallback(async (kind: 'chat' | 'vision') => {
     const model = kind === 'chat' ? selectedModel : selectedVisionModel;
-    if (healthRequest.current || !model) return;
-    healthRequest.current = true;
+    if (capabilityRequest.current || !model) return;
+    const controller = new AbortController();
+    capabilityRequest.current = controller;
     setIsCheckingHealth(true);
     // Keep the inventory and selected model visible, but revoke the old
     // eligibility while the server is checking the selected model again.
     setCapabilities(previous => previous && withoutReadiness(previous, kind, model, 'inference_check_in_progress'));
     try {
-      setCapabilities(await (kind === 'chat' ? checkModelInference(model, visionSelection)
-        : checkVisionInference(model, selectedModel)));
-    } catch {
-      setCapabilities(previous => previous && withoutReadiness(previous, kind, model, 'inference_check_failed'));
+      const report = await (kind === 'chat' ? checkModelInference(model, visionSelection, controller.signal)
+        : checkVisionInference(model, selectedModel, controller.signal));
+      if (!controller.signal.aborted) {
+        setCapabilities(report);
+        setCapabilityError(null);
+      }
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      const reason = error instanceof Error && error.name === 'TimeoutError' ? 'inference_check_timed_out' : 'inference_check_failed';
+      setCapabilities(previous => previous && withoutReadiness(previous, kind, model, reason));
       addToast('error', `The ${kind} inference check could not be completed. Check inventory and retry.`);
     } finally {
-      healthRequest.current = false;
-      setIsCheckingHealth(false);
+      if (capabilityRequest.current === controller) {
+        capabilityRequest.current = null;
+        setIsCheckingHealth(false);
+      }
     }
   }, [selectedModel, selectedVisionModel, visionSelection, addToast]);
   const checkSelectedModel = useCallback(() => checkSelectedInference('chat'), [checkSelectedInference]);
@@ -239,6 +283,7 @@ export const WorkbenchProvider: React.FC<{ children: ReactNode }> = ({ children 
         refreshCapabilities,
         isBackendConnected,
         isCheckingHealth,
+        capabilityError,
         refreshHealth,
         availableModels,
         defaultModel,

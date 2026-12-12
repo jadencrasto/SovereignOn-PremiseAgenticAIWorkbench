@@ -55,6 +55,10 @@ export interface CapabilityReport {
   document_intelligence?: DocumentIntelligenceReport;
 }
 
+export class InvalidCapabilityReportError extends Error {
+  constructor() { super('Invalid capability response'); }
+}
+
 const reasons: Record<string, string> = {
   startup_complete: 'Backend startup completed.',
   startup_incomplete: 'Backend startup has not completed.',
@@ -66,16 +70,17 @@ const reasons: Record<string, string> = {
   provider_not_checked: 'This provider is outside the local inventory check.',
   inventory_observed: 'Ollama returned its model inventory.',
   invalid_model_inventory: 'Ollama returned an invalid or oversized inventory.',
-  ollama_check_failed: 'Could not read the local Ollama inventory.',
+  ollama_check_failed: 'The Ollama inventory request failed or timed out.',
   configured_model_missing: 'The configured model was not listed by Ollama.',
   model_listed: 'Ollama listed the model. Sending a request checks whether it responds.',
   local_text_chat_only: 'This profile supports text chat only.',
   component_not_initialized: 'A required backend component is not initialized.',
   prerequisites_observed: 'Required models were listed. Inference was not checked.',
-  inference_not_checked: 'This installed model has not been checked for chat inference.',
-  inference_check_in_progress: 'Checking chat inference.',
+  inference_not_checked: 'Inference has not been checked for this selection.',
+  inference_check_in_progress: 'Checking model inference.',
   inference_check_expired: 'The inference check expired. Check the model again.',
   inference_check_failed: 'The model inference check failed or timed out.',
+  inference_check_timed_out: 'The workbench timed out waiting for the inference check.',
   model_identity_changed: 'The model identity changed. Check inference again.',
   inference_verified: 'The backend completed a recent inference check for this model.',
   unsupported_chat_model: 'This model is not configured for chat.',
@@ -89,7 +94,7 @@ const reasons: Record<string, string> = {
 };
 
 export function describeCapability(capability: Capability): string {
-  return reasons[capability.reason] ?? 'No verified status detail is available.';
+  return Object.hasOwn(reasons, capability.reason) ? reasons[capability.reason] : 'No verified status detail is available.';
 }
 
 export function capabilityFor(report: CapabilityReport | null, name: CapabilityName, offline = false): Capability {
@@ -103,12 +108,19 @@ export function permitsCapability(report: CapabilityReport | null, name: Capabil
 }
 
 // Match the backend's Ollama inventory normalization for implicit :latest tags.
+export function modelInventoryKey(id: string): string {
+  return id.startsWith('ollama/') && id.lastIndexOf(':') < id.lastIndexOf('/') ? `${id}:latest` : id;
+}
+
+export function visibleModelId(id?: string | null) {
+  return id && /^[\w.-]+\/[\w][\w.:/-]{0,255}$/.test(id) && !id.includes('://') &&
+    !id.includes('/../') && !/^[^/]+\/[a-z]:\//i.test(id) ? id : undefined;
+}
+
 export function modelInInventory(report: CapabilityReport, selectedModel: string): boolean {
   if (!selectedModel.startsWith('ollama/')) return false;
-  const normalize = (name: string) => name.includes(':') && name.lastIndexOf(':') > name.lastIndexOf('/')
-    ? name : `${name}:latest`;
-  const selected = normalize(selectedModel.slice('ollama/'.length));
-  return report.installed_models.some(model => normalize(model) === selected);
+  const selected = modelInventoryKey(selectedModel);
+  return report.installed_models.some(model => modelInventoryKey(`ollama/${model}`) === selected);
 }
 
 // An unknown capability is not evidence that a request can be served.
@@ -144,7 +156,7 @@ function isModelReadiness(value: ModelReadiness | undefined, localChat = false):
 }
 
 export function parseCapabilityReport(value: unknown): CapabilityReport {
-  if (!value || typeof value !== 'object') throw new Error('Invalid capability response');
+  if (!value || typeof value !== 'object') throw new InvalidCapabilityReportError();
   const report = value as Partial<CapabilityReport>;
   if (report.schema_version !== 1 || report.deployment_verified !== false ||
       typeof report.environment !== 'string' ||
@@ -168,7 +180,7 @@ export function parseCapabilityReport(value: unknown): CapabilityReport {
         (!Array.isArray(report.vision_models) || !report.vision_models.every(name => typeof name === 'string'))) ||
       (report.selected_vision_model !== undefined && !isModelReadiness(report.selected_vision_model, report.run_profile === 'local_dev')) ||
       (report.text_file_understanding !== undefined && typeof report.text_file_understanding !== 'boolean')) {
-    throw new Error('Invalid capability response');
+    throw new InvalidCapabilityReportError();
   }
   return report as CapabilityReport;
 }

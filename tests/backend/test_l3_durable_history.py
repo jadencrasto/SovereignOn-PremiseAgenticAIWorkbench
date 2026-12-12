@@ -174,7 +174,7 @@ def test_restart_recovers_principal_turns_and_deletion_without_reexecution(durab
                 assert (await client.get(history_path(completed))).json()["title"] == "Retained Cedar"
         with closing(sqlite3.connect(root / "history.sqlite3")) as db:
             assert db.execute("PRAGMA journal_mode").fetchone() == ("wal",)
-            assert db.execute("PRAGMA user_version").fetchone() == (1,)
+            assert db.execute("PRAGMA user_version").fetchone() == (local_history._SCHEMA_VERSION,)
             assert db.execute("SELECT COUNT(*) FROM local_history_transcripts WHERE id=?", (deleted["session_id"],)).fetchone() == (0,)
 
     run_offline(exercise())

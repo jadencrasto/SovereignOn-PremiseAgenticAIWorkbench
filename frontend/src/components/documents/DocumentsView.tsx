@@ -8,7 +8,8 @@ import { capabilityFor, describeCapability } from '../../api/capabilities';
 import { FileText, RefreshCw, Database, Shield, Layers } from 'lucide-react';
 
 export const DocumentsView: React.FC = () => {
-  const { documents, isDocsLoading, documentsError, refreshDocuments, addToast, capabilities } = useWorkbench();
+  const { documents, isDocsLoading, documentsError, refreshDocuments, addToast, capabilities,
+    isCheckingHealth, setActiveTab, runProfile } = useWorkbench();
   const [isUploading, setIsUploading] = useState<boolean>(false);
   const [selectedDocId, setSelectedDocId] = useState<string | null>(null);
 
@@ -38,17 +39,45 @@ export const DocumentsView: React.FC = () => {
     }
   };
 
-  const status = capabilityFor(capabilities, 'document_rag');
+  const status = capabilityFor(capabilities, 'document_rag', !isCheckingHealth);
+  const local = (runProfile ?? capabilities?.run_profile) === 'local_dev';
   if (status.state !== 'available') {
     return (
-      <div className="flex-1 bg-white p-6">
-        <h1 className="text-xl font-bold text-slate-900">Document Knowledge &amp; Local RAG</h1>
-        <p role="status" className="mt-3 text-sm text-slate-700">
-          Document ingestion and retrieval are {status.state}. {describeCapability(status)}
-        </p>
-        <p className="mt-2 text-xs text-slate-500">
-          Planned text formats: PDF, DOCX, TXT and Markdown. No documents can be indexed or searched while this capability is unavailable.
-        </p>
+      <div className="min-h-0 flex-1 overflow-y-auto bg-white p-6 text-slate-800">
+        <div className="mx-auto max-w-5xl space-y-5">
+          <h1 className="text-xl font-bold text-slate-900">Documents &amp; Knowledge</h1>
+          <section aria-label="Protected document library" className="rounded-lg border border-slate-200 p-4">
+            <h2 className="font-semibold">Protected document library</h2>
+            <p role="status" className="mt-2 text-sm">
+              Document ingestion and retrieval are {status.state}. {describeCapability(status)}
+            </p>
+            <p className="mt-1 text-sm">No documents can be indexed or searched here while this capability is unavailable.</p>
+          </section>
+          <section aria-label="Chat file analysis" className="rounded-lg border border-slate-200 p-4">
+            <h2 className="font-semibold">Chat file analysis</h2>
+            {!capabilities ? <p className="mt-2 text-sm">
+              {isCheckingHealth ? 'Checking file analysis availability…' : 'File analysis status could not be confirmed.'}
+            </p> : capabilities.text_file_understanding === true && !local ? <>
+              <p className="mt-2 text-sm">Attach UTF-8 TXT, CSV or JSON in Chat to preview the file and ask a question.
+                File analysis is request-scoped and does not add sources to the document library.</p>
+              <button type="button" onClick={() => setActiveTab('chat')}
+                className="mt-3 rounded-md bg-blue-700 px-3 py-1.5 text-sm font-medium text-white hover:bg-blue-800">
+                Open Chat to attach a file
+              </button>
+            </> : <p className="mt-2 text-sm">TXT, CSV and JSON attachment analysis is unavailable in this session.</p>}
+            <p className="mt-2 text-sm">Direct PDF, DOCX and XLSX Chat attachments are unavailable.</p>
+          </section>
+          <section aria-label="Registered local sources" className="rounded-lg border border-slate-200 p-4">
+            <h2 className="font-semibold">Registered local sources</h2>
+            {local ? capabilities?.local_knowledge?.available === true ? <>
+              <p className="mt-2 text-sm">Use Local knowledge in Chat to register a supported file and check its extraction result. Choose a registered source to ask about it.</p>
+              <button type="button" onClick={() => setActiveTab('chat')} className="mt-3 text-sm font-medium text-blue-700 underline focus-visible:outline">
+                Open Chat for local sources
+              </button>
+            </> : <p role="status" className="mt-2 text-sm">{isCheckingHealth ? 'Checking local knowledge availability…' : 'Local knowledge is unavailable in this session.'}</p>
+              : <p className="mt-2 text-sm">Source registration and questions about registered sources are available in Chat in the local development profile.</p>}
+          </section>
+        </div>
       </div>
     );
   }
@@ -58,6 +87,13 @@ export const DocumentsView: React.FC = () => {
       <h1 className="text-xl font-bold text-slate-900">Document Knowledge &amp; Local RAG</h1>
       <p role="alert" className="mt-3 text-sm text-slate-700">{documentsError}</p>
       <button className="mt-3 text-sm underline" onClick={() => refreshDocuments()} disabled={isDocsLoading}>Retry</button>
+    </div>;
+  }
+
+  if (isDocsLoading && documents.length === 0) {
+    return <div className="flex-1 bg-white p-6">
+      <h1 className="text-xl font-bold text-slate-900">Documents &amp; Knowledge</h1>
+      <p role="status" className="mt-3 text-sm text-slate-700">Loading the document library…</p>
     </div>;
   }
 

@@ -4,7 +4,8 @@
  * Industrial Hardware Readout Strip (White & Light Blue Style)
  */
 
-import React, { useState, useEffect } from 'react';
+import { sessionFetch } from '../../api/client';
+import React, { useState, useEffect, useRef } from 'react';
 import { useWorkbench } from '../../context/WorkbenchContext';
 import { capabilityFor } from '../../api/capabilities';
 import { RefreshCw } from 'lucide-react';
@@ -41,25 +42,39 @@ export const StatusBar: React.FC = () => {
     runProfile,
   } = useWorkbench();
   const local = (runProfile ?? capabilities?.run_profile) === 'local_dev';
+  const pollHardware = capabilities !== null && !local;
+  const knowledge = capabilities?.local_knowledge;
+  const localKnowledgeAvailable = knowledge?.available === true && knowledge.mode === 'bounded_lexical';
 
   const [hw, setHw] = useState<HardwareTelemetry | null>(null);
 
-  const fetchHardware = async () => {
-    if (local) return;
-    try {
-      const res = await fetch('/api/hardware/status');
-      if (res.ok) {
-        const data = await res.json();
-        setHw(data);
-      }
-    } catch {}
-  };
+  const fetchHardware = useRef<() => void>(() => {});
 
   useEffect(() => {
-    fetchHardware();
-    const timer = setInterval(fetchHardware, 4000);
-    return () => clearInterval(timer);
-  }, [local]);
+    setHw(null);
+    if (!pollHardware) return;
+    const controller = new AbortController();
+    let active = true;
+    const refresh = async () => {
+      if (!active) return;
+      try {
+        const res = await sessionFetch('/api/hardware/status', { signal: controller.signal });
+        if (res.ok) {
+          const data = await res.json();
+          if (active) setHw(data);
+        }
+      } catch {}
+    };
+    fetchHardware.current = refresh;
+    void refresh();
+    const timer = setInterval(refresh, 4000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+      controller.abort();
+      fetchHardware.current = () => {};
+    };
+  }, [pollHardware]);
 
   return (
     <footer className="h-10 bg-white border-t-2 border-[#cbd5e1] px-5 flex items-center justify-between text-[11px] font-mono select-none shrink-0 overflow-x-auto text-[#0f172a]">
@@ -74,7 +89,7 @@ export const StatusBar: React.FC = () => {
           <button
             onClick={() => {
               refreshHealth();
-              fetchHardware();
+              fetchHardware.current();
             }}
             title="Refresh hardware readout"
             className="ml-1 text-slate-400 hover:text-blue-600 transition-colors"
@@ -114,9 +129,11 @@ export const StatusBar: React.FC = () => {
 
         {/* Local Vector Chunks */}
         <div className="hidden md:flex items-center gap-1.5 px-2.5 py-1 bg-slate-50 border border-slate-200 text-slate-700 shadow-sm rounded-sm">
-          <span className="text-slate-500">KB_INDEX:</span>
+          <span className="text-slate-500">{local ? 'LOCAL_KB:' : 'KB_INDEX:'}</span>
           <span className="text-slate-600">
-            {capabilityFor(capabilities, 'document_rag').state.toUpperCase()}
+            {local
+              ? localKnowledgeAvailable ? 'AVAILABLE · BOUNDED_LEXICAL' : 'UNAVAILABLE'
+              : capabilityFor(capabilities, 'document_rag').state.toUpperCase()}
           </span>
         </div>
       </div>

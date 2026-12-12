@@ -10,6 +10,7 @@
  * - One-click download button
  */
 
+import { sessionFetch } from '../../api/client';
 import React, { useState, useEffect } from 'react';
 import {
   FileSpreadsheet,
@@ -54,7 +55,7 @@ export const ArtifactViewer: React.FC = () => {
   const loadArtifacts = async () => {
     setLoading(true);
     try {
-      const res = await fetch('/api/artifacts');
+      const res = await sessionFetch('/api/artifacts');
       if (res.ok) {
         const data = await res.json();
         setArtifacts(data.artifacts || []);
@@ -81,7 +82,7 @@ export const ArtifactViewer: React.FC = () => {
     setPreviewData(null);
 
     try {
-      const res = await fetch(`/api/artifacts/${encodeURIComponent(filename)}/preview`);
+      const res = await sessionFetch(`/api/artifacts/${encodeURIComponent(filename)}/preview`);
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
         throw new Error(errData.detail || `HTTP ${res.status}: Failed to load preview`);

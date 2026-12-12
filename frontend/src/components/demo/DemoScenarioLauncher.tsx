@@ -4,6 +4,7 @@
  * Precision Industrial Procedures (White & Light Blue Style)
  */
 
+import { sessionFetch } from '../../api/client';
 import React, { useState, useEffect } from 'react';
 import { useWorkbench } from '../../context/WorkbenchContext';
 import {
@@ -38,7 +39,7 @@ export const DemoScenarioLauncher: React.FC = () => {
   const { setActiveTab, addToast } = useWorkbench();
 
   useEffect(() => {
-    fetch('/api/demo/scenarios')
+    sessionFetch('/api/demo/scenarios')
       .then((res) => res.json())
       .then((data) => {
         if (data.scenarios) {

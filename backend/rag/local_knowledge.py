@@ -91,6 +91,18 @@ class ScopedSource(Revision):
     label: str = Field(min_length=1, max_length=180)
 
 
+class ComparisonPair(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    first: Revision
+    second: Revision
+
+    @model_validator(mode='after')
+    def distinct_sources(self):
+        if self.first.source_id == self.second.source_id:
+            raise ValueError('Choose two different registered sources.')
+        return self
+
+
 class KnowledgeScope(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
     corpus_id: _SOURCE_ID
@@ -556,6 +568,26 @@ class LocalKnowledge:
         if scope.corpus_id != self.id or any(not self._matches_revision(ref) for ref in scope.sources):
             raise KnowledgeConflict('Selected local sources changed. Submit a new question with current sources.')
 
+    def comparison_sources(self, owner, pair):
+        self._authorize(owner)
+        snapshot = self._sources
+        selected = tuple(snapshot.get(ref.source_id) for ref in (pair.first, pair.second))
+        for source, ref in zip(selected, (pair.first, pair.second), strict=True):
+            if source is None or source.attachment_scope is not None:
+                raise KeyError('Registered source unavailable')
+            if source.revision != ref.revision or source.digest != ref.digest:
+                raise KnowledgeConflict('A selected source has changed. Select its current revision to compare again.')
+        return selected
+
+    def compare(self, owner, pair):
+        from backend.rag.local_comparison import compare_extracted_sources
+
+        first, second = self.comparison_sources(owner, pair)
+        result = compare_extracted_sources(first, second)
+        self.comparison_sources(owner, pair)
+        result['comparison_id'] = hashlib.sha256(_encode([owner, result])).hexdigest()
+        return result
+
     def _matches_revision(self, ref):
         source = self._sources.get(ref.source_id)
         return source is not None and source.revision == ref.revision and source.digest == ref.digest
@@ -565,7 +597,7 @@ class LocalKnowledge:
         return sorted({tag for ref in scope.sources for passage in self._sources[ref.source_id].passages
                        if passage.context.searchable for tag in passage.equipment() if re.fullmatch(r'P[- ]?\d+', tag)})
 
-    def _question(self, question, source_ids=None):
+    def _question(self, question, source_ids=None, *, passages_only=False):
         known = {tag for source in self._selected_sources(source_ids)
                  for passage in source.passages if passage.context.searchable for tag in passage.equipment()}
         requested, ambiguous = resolve_entities(question, known)
@@ -584,17 +616,18 @@ class LocalKnowledge:
             query -= {'section', 'heading', 'describe', 'contain', 'cover', 'mention'}
         if values:
             query -= {'equivalent', 'match', 'correspond', 'value', 'listed', 'specified', 'equal', 'equals'}
-        fact = requested_fact(question, values, navigation=navigation)
+        # Passage browsing ranks evidence without requiring a complete answer to an inferred question.
+        fact = None if passages_only else requested_fact(question, values, navigation=navigation)
         if fact and fact.attribute == 'requirements':
             query -= {'requirement', 'require', 'two', '2', 'policy', 'report', 'file', 'record',
                       'summarize', 'summarise', 'their', 'key', 'important', 'selected', 'registered'}
         return RetrievalQuestion(query, requested, clarification, conditions(question), quantities(question), values, fact)
 
-    def retrieve(self, owner, question, source_ids=None):
+    def retrieve(self, owner, question, source_ids=None, *, passages_only=False):
         self._authorize(owner)
         if not question or len(question) > MAX_QUESTION:
             return ()
-        target = self._question(question, source_ids)
+        target = self._question(question, source_ids, passages_only=passages_only)
         if (target.clarification or len(target.terms) > 32
                 or not (target.terms or target.requested_entities or target.measurements
                         or target.fact and target.fact.attribute == 'requirements')):
@@ -681,6 +714,69 @@ class LocalKnowledge:
             if source.passages[item.chunk_index].text != item.text:
                 raise KnowledgeConflict('Local sources changed while answering.')
 
+    def search_registered_evidence(self, owner, question, source_ref=None):
+        scope = self.bind_scope(owner, [source_ref.source_id] if source_ref else None)
+        if source_ref:
+            source = scope.sources[0]
+            if (source.revision, source.digest) != (source_ref.revision, source_ref.digest):
+                raise KnowledgeConflict('The selected source changed. Choose its current revision.')
+        selected = {source.source_id: source for source in scope.sources}
+        hits = self.retrieve(owner, question, set(selected), passages_only=True)
+        references = [
+            Citation(**selected[hit.document_id].model_dump(exclude={'label'}), passage=hit.chunk_index,
+                     excerpt_digest=_digest(hit.text))
+            for hit in hits
+        ]
+        self.check_scope(owner, scope)
+        return self.inspect_registered_evidence(owner, references)
+
+    def inspect_registered_evidence(self, owner, references):
+        self._authorize(owner)
+        items = []
+        for number, ref in enumerate(references, 1):
+            source = self._sources.get(ref.source_id)
+            if (source is None or source.attachment_scope is not None or source.revision != ref.revision
+                    or source.digest != ref.digest or ref.passage >= len(source.passages)):
+                items.append(None)
+                continue
+            passage = source.passages[ref.passage]
+            if not passage.context.searchable or ref.excerpt_digest != _digest(passage.text):
+                items.append(None)
+                continue
+            citation = self._public_citation(source, passage, ref, number)
+            items.append({
+                'reference': ref.model_dump(exclude_none=True), 'citation': citation,
+                'extraction': source.document.public() if source.document else None,
+            } if citation else None)
+        return items
+
+    def _public_citation(self, source, passage, ref, number):
+        citation = {**source.reference(), 'number': number, 'label': source.label,
+                    'passage_id': f'{source.id}_chunk_{passage.index}', 'line': passage.line,
+                    'start': passage.start, 'end': passage.end, 'excerpt': passage.text}
+        citation['line_end'] = passage.line
+        if source.document:
+            locator = source.locator(passage.line)
+            if locator is None:
+                return None
+            citation['document_locator'] = locator
+        if passage.context.sections:
+            leaf = passage.context.sections[-1]
+            citation.update(heading=source.text.split('\n')[leaf.line - 1].strip(), heading_line=leaf.line)
+            citation['sections'] = [
+                {'id': f'{source.id}:r{source.revision}:line-{section.line}', 'title': section.title,
+                 'line': section.line, 'level': section.level} for section in passage.context.sections
+            ]
+        if passage.context.table_header:
+            citation['table_header'] = ' | '.join(passage.context.table_header)
+        if equipment := passage.equipment():
+            citation['equipment'] = list(equipment.values())
+        if values := passage.values():
+            citation['measurements'] = list(dict.fromkeys(value.raw for value in values))
+        if ref.match_reasons:
+            citation['match_reasons'] = ref.match_reasons
+        return citation
+
     def public_receipt(self, owner, receipt):
         self._authorize(owner)
         receipt = KnowledgeReceipt.model_validate(receipt)
@@ -701,30 +797,9 @@ class LocalKnowledge:
             passage = source.passages[ref.passage]
             if ref.excerpt_digest != _digest(passage.text):
                 return None
-            citation = {**source.reference(), 'number': number, 'label': source.label,
-                        'passage_id': f'{source.id}_chunk_{passage.index}', 'line': passage.line,
-                        'start': passage.start, 'end': passage.end, 'excerpt': passage.text}
-            citation['line_end'] = passage.line
-            if source.document:
-                locator = source.locator(passage.line)
-                if locator is None:
-                    return None
-                citation['document_locator'] = locator
-            if passage.context.sections:
-                leaf = passage.context.sections[-1]
-                citation.update(heading=source.text.split('\n')[leaf.line - 1].strip(), heading_line=leaf.line)
-                citation['sections'] = [
-                    {'id': f'{source.id}:r{source.revision}:line-{section.line}', 'title': section.title,
-                     'line': section.line, 'level': section.level} for section in passage.context.sections
-                ]
-            if passage.context.table_header:
-                citation['table_header'] = ' | '.join(passage.context.table_header)
-            if equipment := passage.equipment():
-                citation['equipment'] = list(equipment.values())
-            if values := passage.values():
-                citation['measurements'] = list(dict.fromkeys(value.raw for value in values))
-            if ref.match_reasons:
-                citation['match_reasons'] = ref.match_reasons
+            citation = self._public_citation(source, passage, ref, number)
+            if citation is None:
+                return None
             citations.append(citation)
             cited_passages.append(passage)
         result = {'state': 'grounded' if citations else 'insufficient', 'citations': citations}

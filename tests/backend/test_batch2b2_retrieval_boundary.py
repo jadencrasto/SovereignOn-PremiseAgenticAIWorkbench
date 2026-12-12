@@ -113,14 +113,18 @@ async def test_actual_pending_and_revoked_registry_rows_are_denied(tmp_path):
 
 @pytest.mark.asyncio
 async def test_live_knowledge_graph_api_denies_document_derived_results():
-    from fastapi import HTTPException
     from backend.api.knowledge_graph import get_knowledge_graph
     from backend.auth.models import User
     graph = MagicMock()
-    state = SimpleNamespace(settings=SimpleNamespace(auth_enabled=True, app_env='development'), graph_service=graph)
+    graph.topology_available.return_value = True
+    state = SimpleNamespace(settings=SimpleNamespace(auth_enabled=True, app_env='development'),
+                            graph_service=graph, doc_service=MagicMock())
     request = SimpleNamespace(app=SimpleNamespace(state=state), headers={})
     user = User(id='a', username='a', password_hash='synthetic', role='operator', clearance='L1', created_at='2026-01-01T00:00:00Z')
-    with pytest.raises(HTTPException) as exc:
-        await get_knowledge_graph(request, None, user)
-    assert exc.value.status_code == 503
+    result = await get_knowledge_graph(request, None, user)
+    assert result['builtin_graph'] == 'available'
+    assert result['document_enrichment'] == 'blocked'
+    assert result['effective_clearance'] == 'viewer'
+    assert result['nodes'] and all(node['category'] != 'document' for node in result['nodes'])
+    state.doc_service.list_documents.assert_not_called()
     graph.get_full_graph.assert_not_called()

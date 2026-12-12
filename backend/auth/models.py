@@ -467,6 +467,8 @@ class AuthStore:
         password_hash: Optional[str] = None,
         must_change_password: Optional[bool] = None,
         last_login_at: Optional[str] = None,
+        *,
+        expected_password_hash: Optional[str] = None,
     ) -> bool:
         with self._lock:
             conn = self._connect()
@@ -502,9 +504,16 @@ class AuthStore:
                     return False
 
                 values.append(user_id)
+                condition = "id = ?"
+                if expected_password_hash is not None:
+                    condition += " AND password_hash = ? AND is_active = 1"
+                    values.append(expected_password_hash)
                 cur = conn.execute(
-                    f"UPDATE users SET {', '.join(fields)} WHERE id = ?", values
+                    f"UPDATE users SET {', '.join(fields)} WHERE {condition}", values
                 )
+                if cur.rowcount and password_hash is not None:
+                    # Reuse the revocation operation without opening a second transaction.
+                    self._delete_user_sessions(conn, user_id)
                 conn.commit()
                 return cur.rowcount > 0
             finally:
@@ -514,10 +523,20 @@ class AuthStore:
     # Sessions
     # ------------------------------------------------------------------
 
-    def save_session(self, session: SessionData) -> None:
+    def save_session(self, session: SessionData, *, expected_password_hash: Optional[str] = None) -> bool:
         with self._lock:
             conn = self._connect()
             try:
+                if expected_password_hash is not None:
+                    # Take the SQLite write lock and check the exact credentials
+                    # verified by login before inserting the session in this transaction.
+                    cur = conn.execute(
+                        """UPDATE users SET last_login_at = ?
+                           WHERE id = ? AND password_hash = ? AND is_active = 1""",
+                        (session.created_at, session.user_id, expected_password_hash),
+                    )
+                    if not cur.rowcount:
+                        return False
                 conn.execute(
                     """INSERT OR REPLACE INTO sessions
                        (token_hash, user_id, created_at, last_seen_at, expires_at, revoked_at)
@@ -532,6 +551,7 @@ class AuthStore:
                     ),
                 )
                 conn.commit()
+                return True
             finally:
                 conn.close()
 
@@ -556,15 +576,17 @@ class AuthStore:
             finally:
                 conn.close()
 
-    def touch_session(self, token_hash: str, last_seen_at: str, expires_at: str) -> None:
+    def touch_session(self, token_hash: str, last_seen_at: str, expires_at: str) -> bool:
         with self._lock:
             conn = self._connect()
             try:
-                conn.execute(
-                    "UPDATE sessions SET last_seen_at = ?, expires_at = ? WHERE token_hash = ?",
+                cur = conn.execute(
+                    """UPDATE sessions SET last_seen_at = ?, expires_at = ?
+                       WHERE token_hash = ? AND revoked_at IS NULL""",
                     (last_seen_at, expires_at, token_hash),
                 )
                 conn.commit()
+                return cur.rowcount > 0
             finally:
                 conn.close()
 
@@ -584,13 +606,15 @@ class AuthStore:
         with self._lock:
             conn = self._connect()
             try:
-                cur = conn.execute(
-                    "DELETE FROM sessions WHERE user_id = ?", (user_id,)
-                )
+                count = self._delete_user_sessions(conn, user_id)
                 conn.commit()
-                return cur.rowcount
+                return count
             finally:
                 conn.close()
+
+    @staticmethod
+    def _delete_user_sessions(conn: sqlite3.Connection, user_id: str) -> int:
+        return conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,)).rowcount
 
     def delete_expired_sessions(self, now_iso: str) -> int:
         with self._lock:

@@ -2,8 +2,13 @@ import { parseCapabilityReport } from "./capabilities";
 import { ApiError, apiRequest } from './client';
 import type { HealthResponse, ReadinessResponse } from '../types';
 
-export async function checkHealth(): Promise<HealthResponse> {
-  return apiRequest<HealthResponse>('/api/health', { signal: AbortSignal.timeout(5000), cache: 'no-store' });
+function boundedSignal(ms: number, signal?: AbortSignal) {
+  const timeout = AbortSignal.timeout(ms);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
+export async function checkHealth(signal?: AbortSignal): Promise<HealthResponse> {
+  return apiRequest<HealthResponse>('/api/health', { signal: boundedSignal(5000, signal), cache: 'no-store' });
 }
 
 export async function fetchSystemReadinessApi(): Promise<ReadinessResponse> {
@@ -16,7 +21,7 @@ export async function fetchSystemReadinessApi(): Promise<ReadinessResponse> {
   return resp.json();
 }
 
-export async function fetchCapabilities(checkOllama = false, model = '', visionModel = '') {
+export async function fetchCapabilities(checkOllama = false, model = '', visionModel = '', signal?: AbortSignal) {
   const query = new URLSearchParams();
   if (model) query.set('model', model);
   if (visionModel) query.set('vision_model', visionModel);
@@ -24,22 +29,22 @@ export async function fetchCapabilities(checkOllama = false, model = '', visionM
     (query.size ? `?${query}` : '');
   return requestCapabilityReport(path, {
     method: checkOllama ? 'POST' : 'GET',
-    signal: AbortSignal.timeout(5000),
+    signal: boundedSignal(5000, signal),
     cache: 'no-store',
   });
 }
 
-export async function checkModelInference(model: string, visionModel = '') {
+export async function checkModelInference(model: string, visionModel = '', signal?: AbortSignal) {
   return requestCapabilityReport('/api/health/capabilities/inference-check' +
     (visionModel ? `?vision_model=${encodeURIComponent(visionModel)}` : ''), {
-    method: 'POST', body: JSON.stringify({ model }), signal: AbortSignal.timeout(35000), cache: 'no-store',
+    method: 'POST', body: JSON.stringify({ model }), signal: boundedSignal(35000, signal), cache: 'no-store',
   }, 'chat');
 }
 
-export async function checkVisionInference(visionModel: string, model = '') {
+export async function checkVisionInference(visionModel: string, model = '', signal?: AbortSignal) {
   return requestCapabilityReport('/api/health/capabilities/vision-check' +
     (model ? `?model=${encodeURIComponent(model)}` : ''), {
-    method: 'POST', body: JSON.stringify({ model: visionModel }), signal: AbortSignal.timeout(35000), cache: 'no-store',
+    method: 'POST', body: JSON.stringify({ model: visionModel }), signal: boundedSignal(35000, signal), cache: 'no-store',
   }, 'vision');
 }
 

@@ -138,6 +138,8 @@ class Settings(BaseSettings):
     max_plan_steps: int = Field(default=10)
     tool_timeout_seconds: int = Field(default=30)
     model_timeout_seconds: int = Field(default=120)
+    model_stream_idle_timeout_seconds: int = Field(default=120, ge=1, le=300)
+    model_stream_max_duration_seconds: int = Field(default=300, ge=1, le=300)
 
     # ------------------------------------------------------------------
     # Phase 7: Local Authentication & RBAC (default False for dev, enforced True in prod)

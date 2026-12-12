@@ -9,6 +9,7 @@ import React, { createContext, useContext, useState, useEffect, useRef } from 'r
 import type { ReactNode } from 'react';
 import type { User, UserRole } from '../types';
 import { getMeApi, loginApi, logoutApi } from '../api/auth';
+import { advanceSessionScope, observeSession, onSessionEnded } from '../api/client';
 
 interface AuthContextType {
   user: User | null;
@@ -39,41 +40,65 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     const epoch = ++authEpoch.current;
     try {
       const u = await getMeApi();
-      if (epoch === authEpoch.current) setUser(u);
+      if (epoch === authEpoch.current) {
+        observeSession();
+        setUser(u);
+      }
     } catch {
-      if (epoch === authEpoch.current) setUser(null);
+      if (epoch === authEpoch.current) {
+        advanceSessionScope();
+        setUser(null);
+      }
     } finally {
       if (epoch === authEpoch.current) setIsLoading(false);
     }
   };
 
   useEffect(() => {
+    const clearSession = () => {
+      authEpoch.current++;
+      setIsLoading(false);
+      setUser(null);
+    };
+    const unsubscribe = onSessionEnded((reason) => {
+      clearSession();
+      if (reason === 'password_changed') authChannel.current?.postMessage('invalidated');
+    });
     if (typeof BroadcastChannel !== 'undefined') {
       const channel = new BroadcastChannel('sovereign-auth-changes');
       authChannel.current = channel;
       channel.onmessage = (event) => {
         if (event.data === 'changing') {
+          advanceSessionScope();
           authEpoch.current++;
           setIsLoading(true);
           setUser(null);
         } else if (event.data === 'changed') {
           void refreshUser();
+        } else if (event.data === 'invalidated') {
+          advanceSessionScope();
+          clearSession();
         }
       };
       refreshUser();
-      return () => { authChannel.current = null; channel.close(); };
+      return () => { unsubscribe(); authChannel.current = null; channel.close(); };
     }
     refreshUser();
+    return unsubscribe;
   }, []);
 
   const login = async (username: string, password: string) => {
+    advanceSessionScope();
     const epoch = ++authEpoch.current;
     authChannel.current?.postMessage('changing');
     setIsLoading(true);
     setUser(null);
     try {
       const res = await loginApi(username, password);
-      if (epoch === authEpoch.current) setUser(res.user);
+      if (epoch === authEpoch.current) {
+        observeSession();
+        setUser(res.user);
+      }
     } finally {
       if (epoch === authEpoch.current) setIsLoading(false);
       authChannel.current?.postMessage('changed');
@@ -81,6 +106,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   };
 
   const logout = async () => {
+    advanceSessionScope();
     const epoch = ++authEpoch.current;
     authChannel.current?.postMessage('changing');
     setIsLoading(true);

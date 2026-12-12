@@ -1,4 +1,16 @@
-import { apiRequest } from './client';
+import { apiRequest, ApiError } from './client';
+
+export function workflowRequestMessage(error: unknown, fallback: string): string {
+  if (!(error instanceof ApiError)) return fallback;
+  switch (error.status) {
+    case 403: return 'You are not authorized to perform this action.';
+    case 404: return 'The requested draft, revision or workflow is unavailable.';
+    case 409: return 'The draft or workflow changed, or the requested revision is stale. Review the current state.';
+    case 422: return 'The input or requested format is unsupported. Check your changes and try again.';
+    case 503: return 'This capability is currently unavailable. Try again when the backend is ready.';
+    default: return fallback;
+  }
+}
 
 export type WorkflowState = 'running' | 'waiting_clarification' | 'completed' | 'failed' | 'interrupted' | 'cancelled';
 export interface WorkflowSummary {

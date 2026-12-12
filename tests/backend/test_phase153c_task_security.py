@@ -85,7 +85,10 @@ async def test_chat_approval_intercept_does_not_consume_or_report_done(tmp_path)
     engine._approval_manager.get_pending_for_task.return_value = SimpleNamespace(approval_id='ap1')
     router = MagicMock()
     router.resolve_model.return_value = ('ollama','synthetic')
-    request = Request({'type':'http','method':'POST','path':'/api/chat','headers':[]})
+    engine._memory.create_session(session_id='s')
+    app = FastAPI()
+    app.state.settings = Settings(_env_file=None)
+    request = Request({'type':'http','method':'POST','path':'/api/chat','headers':[], 'app': app})
     response = await chat(ChatRequest(session_id='s', message='approve', stream=True), request,
                           engine=engine, model_router=router, current_user=make_user('a'))
     chunks = [part async for part in response.body_iterator]
@@ -110,7 +113,9 @@ def test_artifact_routes_withhold_unverified_task_outputs_for_owner_and_admin(tm
     with TestClient(app) as client:
         for actor in (make_user('a'), make_user('b'), make_user('root','admin','L3')):
             identity['user'] = actor
-            assert client.get('/api/artifacts').json()['artifacts'] == []
+            listing = client.get('/api/artifacts')
+            assert listing.status_code == 503
+            assert 'synthetic.txt' not in listing.text and 'SYNTHETIC_SECRET' not in listing.text
             assert client.get('/api/artifacts/synthetic.txt').status_code == 404
             assert client.get('/api/artifacts/synthetic.txt/preview').status_code == 404
 

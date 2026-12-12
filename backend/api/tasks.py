@@ -10,7 +10,8 @@ Endpoints:
     POST   /api/tasks/{task_id}/cancel    — cancel a task
     GET    /api/tasks/{task_id}/approvals — list approval history
 
-All endpoints are backward-compatible and purely additive.
+Task history and cancellation are owner-scoped, including for administrators.
+Historical content remains withheld independently of metadata availability.
 """
 
 from __future__ import annotations
@@ -29,9 +30,12 @@ from backend.schemas.tasks import (
     ApprovalSchema,
     ApprovalActionRequest,
     ApprovalListResponse,
+    TaskActions,
+    TaskAction,
+    TaskDisclosure,
 )
 from backend.auth.dependencies import get_current_user, require_permission
-from backend.auth.models import Permission, User
+from backend.auth.models import Permission, User, has_permission
 from backend.security.task_access import TASK_CONTENT_WITHHELD, task_content_revalidation_available
 
 logger = logging.getLogger(__name__)
@@ -83,6 +87,30 @@ def _is_task_accessible(task, current_user: User, is_cancel: bool = False) -> bo
 _WITHHELD = TASK_CONTENT_WITHHELD
 
 
+def _metadata(task, user):
+    from backend.agent.task import TERMINAL_TASK_STATUSES, TaskStatus
+
+    if not has_permission(user.role, Permission.MANAGE_TASKS):
+        reason = 'permission_denied'
+    elif task.status in TERMINAL_TASK_STATUSES:
+        reason = 'terminal_state'
+    elif task.status in {TaskStatus.PENDING, TaskStatus.PLANNING, TaskStatus.EXECUTING, TaskStatus.AWAITING_APPROVAL}:
+        reason = 'available'
+    else:
+        reason = 'incompatible_state'
+    plan_present = task.plan is not None or task.plan_present
+    steps = task.plan.steps if task.plan else []
+    progress_available = task.plan is not None or not plan_present
+    return dict(
+        disclosure=TaskDisclosure(plan='withheld' if plan_present else 'absent',
+                                  result='withheld' if task.result is not None else 'absent',
+                                  error='withheld' if task.error is not None else 'absent'),
+        actions=TaskActions(cancel=TaskAction(available=reason == 'available', reason=reason)),
+        step_count=len(steps) if progress_available else None,
+        completed_steps=sum(step.status == 'completed' for step in steps) if progress_available else None,
+    )
+
+
 # ---------------------------------------------------------------------------
 # GET /api/tasks/monitor — Operational Monitoring (Phase 7)
 # ---------------------------------------------------------------------------
@@ -123,34 +151,18 @@ async def list_tasks(
 ):
     """
     List recent tasks.
-    Regular users only see their own tasks.
-    Administrators may view all tasks across the system.
+    All callers, including administrators, only see their own tasks.
     """
-    from backend.auth.models import UserRole
-    is_admin = current_user.role == UserRole.ADMIN.value or current_user.role == UserRole.ADMIN
-
-    if is_admin:
-        tasks = task_manager.list_tasks(limit=limit, status=status)
-    else:
-        tasks = task_manager.list_tasks(limit=limit, status=status, user_id=current_user.id)
+    tasks = task_manager.list_tasks(limit=limit, status=status, user_id=current_user.id)
 
     summaries = []
     for t in tasks:
-        step_count = 0
-        completed_steps = 0
-        if t.plan and t.plan.steps:
-            step_count = len(t.plan.steps)
-            completed_steps = sum(
-                1 for s in t.plan.steps if s.status == "completed"
-            )
-
         summaries.append(TaskSummarySchema(
             task_id=t.task_id,
-            session_id=_WITHHELD,
-            user_request=_WITHHELD,
+            session_id='',
+            user_request='',
             status=t.status,
-            step_count=step_count,
-            completed_steps=completed_steps,
+            **_metadata(t, current_user),
             created_at=t.created_at,
             updated_at=t.updated_at,
             completed_at=t.completed_at,
@@ -166,22 +178,22 @@ async def list_tasks(
 @router.get(
     "/{task_id}",
     response_model=TaskSchema,
-    summary="Get task detail with execution plan",
+    summary="Get owner-scoped task metadata",
 )
 async def get_task(
     task_id: str,
     task_manager=Depends(get_task_manager),
     current_user: User = Depends(require_permission(Permission.VIEW_DATA)),
 ):
-    """Retrieve the full task state including plan steps and current progress."""
+    """Retrieve safe metadata without disclosing historical task content."""
     task = task_manager.get_task(task_id)
-    if task is None or not _is_task_accessible(task, current_user):
-        raise HTTPException(status_code=404, detail=f"Task not found: {task_id}")
+    if task is None or not task.user_id or task.user_id != current_user.id:
+        raise HTTPException(status_code=404, detail="Task not found")
 
     return TaskSchema(
         task_id=task.task_id,
-        session_id=_WITHHELD,
-        user_request=_WITHHELD,
+        session_id='',
+        user_request='',
         plan=None,
         current_step_idx=task.current_step_idx,
         status=task.status,
@@ -190,6 +202,7 @@ async def get_task(
         created_at=task.created_at,
         updated_at=task.updated_at,
         completed_at=task.completed_at,
+        **_metadata(task, current_user),
     )
 
 
@@ -298,8 +311,8 @@ async def cancel_task(
     from backend.agent.task import TaskStateError
 
     task = task_manager.get_task(task_id)
-    if task is None or not _is_task_accessible(task, current_user, is_cancel=True):
-        raise HTTPException(status_code=404, detail=f"Task not found: {task_id}")
+    if task is None or not task.user_id or task.user_id != current_user.id:
+        raise HTTPException(status_code=404, detail="Task not found")
 
     try:
         cancelled_task = task_manager.cancel_task(task_id)

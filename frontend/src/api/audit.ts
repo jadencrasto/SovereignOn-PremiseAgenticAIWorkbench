@@ -4,6 +4,7 @@
  * Centralized Audit API client.
  */
 
+import { sessionFetch } from './client';
 import type { AuditListResponse, AuditSummary } from '../types';
 
 const BASE_URL = '/api/audit';
@@ -26,7 +27,7 @@ export async function fetchAuditEventsApi(params: {
   if (params.tool) query.set('tool', params.tool);
   if (params.success !== undefined) query.set('success', String(params.success));
 
-  const resp = await fetch(`${BASE_URL}/events?${query.toString()}`, {
+  const resp = await sessionFetch(`${BASE_URL}/events?${query.toString()}`, {
     credentials: 'include',
     headers: { 'X-Requested-With': 'XMLHttpRequest' },
   });
@@ -39,7 +40,7 @@ export async function fetchAuditEventsApi(params: {
 }
 
 export async function fetchAuditSummaryApi(): Promise<AuditSummary> {
-  const resp = await fetch(`${BASE_URL}/summary`, {
+  const resp = await sessionFetch(`${BASE_URL}/summary`, {
     credentials: 'include',
     headers: { 'X-Requested-With': 'XMLHttpRequest' },
   });
@@ -52,7 +53,7 @@ export async function fetchAuditSummaryApi(): Promise<AuditSummary> {
 }
 
 export async function pruneAuditLogApi(): Promise<{ message: string; deleted_rows: number }> {
-  const resp = await fetch(`${BASE_URL}/prune`, {
+  const resp = await sessionFetch(`${BASE_URL}/prune`, {
     method: 'POST',
     credentials: 'include',
     headers: { 'X-Requested-With': 'XMLHttpRequest' },

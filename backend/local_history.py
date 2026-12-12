@@ -14,10 +14,12 @@ from backend.agent.conversation_registry import ConversationRegistry
 from backend.agent.sqlite_transaction import immediate_transaction
 from backend.auth.models import AuthStore
 from backend.config import PROJECT_ROOT
+from backend.local_investigations import initialize_investigations
+from backend.local_investigation_schema import V3_OBJECTS, initialize_evidence
 from backend.security.provenance_keystore import ProvenanceKeyRing
 
 _APPLICATION_ID = 0x534C4831
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 3
 _DATABASE = "history.sqlite3"
 _PREFERENCE = "retention.json"
 _LOCK = "history.lock"
@@ -158,8 +160,9 @@ class LocalHistoryStore:
             os.close(fd)
         with closing(sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True)) as conn:
             if existing:
+                version = conn.execute("PRAGMA user_version").fetchone()[0]
                 if (conn.execute("PRAGMA application_id").fetchone()[0] != _APPLICATION_ID
-                        or conn.execute("PRAGMA user_version").fetchone()[0] != _SCHEMA_VERSION
+                        or version not in (1, 2, _SCHEMA_VERSION)
                         or conn.execute("PRAGMA quick_check").fetchall() != [("ok",)]
                         or conn.execute("PRAGMA foreign_key_check").fetchone() is not None):
                     raise RuntimeError("Local history is damaged or has an unsupported schema.")
@@ -167,6 +170,11 @@ class LocalHistoryStore:
                     "SELECT type, name FROM sqlite_schema WHERE substr(name, 1, 7) <> 'sqlite_'"
                 ))
                 expected = {("table", name) for name in _TABLES} | {("index", "idx_conversation_registry_live")}
+                if version >= 2:
+                    expected |= {("table", "local_investigations"), ("index", "idx_local_investigations_owner_updated"),
+                                 ("index", "idx_local_investigations_owner_state_updated")}
+                if version == _SCHEMA_VERSION:
+                    expected |= V3_OBJECTS
                 if objects != expected:
                     raise RuntimeError("Local history has an unexpected database layout.")
             if conn.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
@@ -187,6 +195,10 @@ class LocalHistoryStore:
                 conn.execute("INSERT INTO local_history_identity VALUES (1, ?, ?, ?)",
                              (viewer.id, uuid4().hex, secrets.token_bytes(32)))
                 conn.execute(f"PRAGMA application_id={_APPLICATION_ID}")
+            if not existing or version == 1:
+                initialize_investigations(conn)
+            if not existing or version < _SCHEMA_VERSION:
+                initialize_evidence(conn)
                 conn.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
             identity = conn.execute(
                 "SELECT owner_id, proof_id, proof_key FROM local_history_identity WHERE singleton=1"

@@ -39,7 +39,8 @@ export async function loadSession(id: string): Promise<ChatSession> {
   const messages: ChatMessage[] = record.messages.filter(m => m.role !== 'system').map((m, i) => ({
     id: m.id || `${id}-${i}`, role: m.role, content: m.content,
     timestamp: m.created_at ? new Date(m.created_at).toLocaleString() : '',
-    toolEvents: m.tool_events || [], withheld: m.withheld === true,
+    toolEvents: m.withheld === true ? [] : m.tool_events || [], withheld: m.withheld === true,
+    activityFromHistory: m.role === 'assistant' && m.withheld !== true,
     workflowStatus: m.response_state || undefined,
     localTurn: m.turn,
     numericSourceTurn: m.numeric_source_turn,
@@ -57,10 +58,8 @@ export async function loadSession(id: string): Promise<ChatSession> {
     })),
   }));
   for (const task of record.tasks || []) {
-    const taskStatus = task.status.replace(/[^a-zA-Z0-9_-]/g, '');
-    const approvalStates = task.approval_statuses.join(', ') || 'none';
     messages.push({ id: `task-state-${task.task_id}`, role: 'assistant', timestamp: '',
-      content: `**Task status:** ${taskStatus}. **Approval history:** ${approvalStates}. This is read-only; open Tasks for current state.` });
+      content: '', savedTask: { status: task.status, approvalStates: task.approval_statuses } });
   }
   return { id, messages, title: record.title || messages.find(m => m.role === 'user')?.content.slice(0, 38) || 'Conversation',
     createdAt: record.created_at ? Date.parse(record.created_at) || 0 : 0,
@@ -71,6 +70,7 @@ interface ChatHistorySidebarProps {
   isOpen: boolean;
   onClose: () => void;
   currentSessionId: string;
+  sourceRevision?: { readonly current: number };
   onSelectSession: (session: ChatSession) => void;
   onNewChat: () => void;
   onRenamed?: (id: string, title: string) => void;
@@ -83,6 +83,7 @@ export const ChatHistorySidebar: React.FC<ChatHistorySidebarProps> = ({
   isOpen,
   onClose,
   currentSessionId,
+  sourceRevision,
   onSelectSession,
   onNewChat,
   onRenamed,
@@ -349,10 +350,15 @@ export const ChatHistorySidebar: React.FC<ChatHistorySidebarProps> = ({
                 onClick={async () => {
                   if (!isEditing) {
                     const current = ++generation.current;
+                    const sourceVersion = sourceRevision?.current;
                     setLoading(false);
                     try {
                       const fresh = await loadSession(s.id);
                       if (generation.current !== current) return;
+                      if (sourceVersion !== sourceRevision?.current) {
+                        setError('Local sources changed. Open the conversation again.');
+                        return;
+                      }
                       onSelectSession(fresh);
                       onClose();
                     } catch (err) {

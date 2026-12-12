@@ -63,7 +63,7 @@ def test_provider_deadline_does_not_cancel_the_consumer_between_reads(monkeypatc
             self.closed = True
 
     async def exercise():
-        provider = OllamaProvider('http://127.0.0.1:11434', timeout=.05)
+        provider = OllamaProvider('http://127.0.0.1:11434', stream_max_duration=.05)
         await provider.aclose()
         body = ResponseStream()
         transport = httpx.MockTransport(lambda _: httpx.Response(200, stream=body))

@@ -104,3 +104,4 @@ docs/audit/phase1_5/BATCH2B3O_NATIVE_VM_PACKAGE_REPORT.md
 # -----------------------------------------------------------------------------
 LOCAL_L*.md
 RELEASE_R*.md
+docs/audit/*.md

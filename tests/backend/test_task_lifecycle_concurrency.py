@@ -58,6 +58,11 @@ def multi_user_app(tmp_path: Path):
     """Setup app with auth enabled and pre-seeded users for HTTP endpoint testing."""
     db_path = tmp_path / "tasks_api.db"
     settings = Settings(
+        _env_file=None,
+        conversation_memory_path=tmp_path / 'memory.json',
+        log_dir=tmp_path / 'logs',
+        tasks_dir=tmp_path / 'tasks',
+        local_chat_only=True,
         app_env="development",
         auth_enabled=True,
         tasks_db_path=db_path,
@@ -262,7 +267,7 @@ class TestCancellationRaces:
         appr_record = store.get_approval(approval.approval_id)
         assert appr_record["status"] == "rejected"
 
-    def test_approving_cancelled_task_returns_400(self, multi_user_app):
+    def test_approving_cancelled_task_preserves_provenance_denial(self, multi_user_app):
         client = multi_user_app["client"]
         task_mgr = multi_user_app["task_manager"]
         approval_mgr = multi_user_app["approval_manager"]
@@ -294,8 +299,10 @@ class TestCancellationRaces:
             json={"action": "approve"},
             headers=headers_a,
         )
-        assert resp.status_code == 400
-        assert "cannot approve task in cancelled state" in resp.json()["detail"].lower()
+        assert resp.status_code == 403
+        assert 'source authorization cannot be verified' in resp.json()['detail']
+        assert task_mgr.get_task(task.task_id).status == TaskStatus.CANCELLED
+        assert approval_mgr.get_pending_for_task(task.task_id) is None
 
 
 # ---------------------------------------------------------------------------

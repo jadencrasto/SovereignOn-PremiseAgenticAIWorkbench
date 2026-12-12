@@ -5,6 +5,7 @@
  */
 
 import type { User } from '../types';
+import { sessionFetch } from './client';
 
 const BASE_URL = '/api/auth';
 
@@ -54,7 +55,7 @@ export async function getMeApi(): Promise<User> {
 }
 
 export async function changePasswordApi(currentPassword: string, newPassword: string): Promise<{ message: string }> {
-  const resp = await fetch(`${BASE_URL}/change-password`, {
+  const resp = await sessionFetch(`${BASE_URL}/change-password`, {
     method: 'POST',
     credentials: 'include',
     headers: {
@@ -65,18 +66,20 @@ export async function changePasswordApi(currentPassword: string, newPassword: st
       current_password: currentPassword,
       new_password: newPassword,
     }),
-  });
+  }, true);
 
   if (!resp.ok) {
-    const err = await resp.json().catch(() => ({ detail: 'Failed to change password' }));
-    throw new Error(err.detail || `Error (${resp.status})`);
+    if (resp.status === 401) throw new Error('Your session ended. Sign in again.');
+    if (resp.status === 400) throw new Error('Current password verification failed.');
+    if (resp.status === 422) throw new Error('Enter a valid current and new password.');
+    throw new Error('Password change is unavailable. Try again.');
   }
 
   return resp.json();
 }
 
 export async function listUsersApi(): Promise<User[]> {
-  const resp = await fetch(`${BASE_URL}/users`, {
+  const resp = await sessionFetch(`${BASE_URL}/users`, {
     credentials: 'include',
     headers: { 'X-Requested-With': 'XMLHttpRequest' },
   });

@@ -5,7 +5,53 @@ const output=ts.transpileModule(fs.readFileSync(filename,'utf8'),{compilerOption
 const m=new Module(filename,module);m.filename=filename;m.paths=Module._nodeModulePaths(path.dirname(filename));const orig=m.require.bind(m);
 const mocks={'./MarkdownContent':{MarkdownContent:({content})=>React.createElement('div',null,content)},'./SourceCard':{SourceCard:()=>React.createElement('div',null,'source-secret')},'../agent/PlanTimeline':{PlanTimeline:()=>React.createElement('div',null,'plan-secret')},'../agent/ApprovalCard':{ApprovalCard:()=>React.createElement('div',null,'approval-secret')}};
 m.require=n=>Object.hasOwn(mocks,n)?mocks[n]:orig(n);m._compile(output,filename);
+
+const renderRecovery = message => renderToStaticMarkup(React.createElement(m.exports.MessageItem, {
+  message: { id: 'recovery', role: 'assistant', content: '', timestamp: '', ...message },
+}));
+
+test('L30.1 labels disconnected output as partial and keeps tool outcomes separate', () => {
+  const html = renderRecovery({ clientInterrupted: true, workflowStatus: 'interrupted', content: 'Partial output',
+    toolEvents: [{ type: 'tool_result', tool: 'calculator', success: true },
+      { type: 'tool_result', tool: 'unit_conversion', success: false },
+      { type: 'tool_start', tool: 'calculator' }] });
+  assert.match(html, /Partial response.*Partial output/);
+  assert.match(html, /Server cancellation and the final result are unconfirmed/);
+  assert.match(html, /Calculator · Completed/);
+  assert.match(html, /Unit conversion · Failed/i);
+  assert.match(html, /Calculator · Outcome uncertain/);
+  assert.doesNotMatch(html, /Workflow completed|Workflow cancelled|>Copy<|>Retry</);
+});
+
+test('L30.1 distinguishes a saved interruption with checkpoints from missing checkpoint data', () => {
+  const saved = { role: 'user', localTurn: { attempt: 2, plan_revision: 4, state: 'interrupted', workflow_progress: ['retrieve'] } };
+  const html = renderRecovery(saved);
+  assert.match(html, /Saved turn.*Attempt 2.*Plan revision 4/);
+  assert.match(html, /server recorded an interruption/i);
+  assert.match(html, /Completed work: source retrieval/);
+  assert.doesNotMatch(html, /No workflow checkpoint|Response completed/);
+  assert.match(renderRecovery({ ...saved, localTurn: { ...saved.localTurn, workflow_progress: [] } }), /No workflow checkpoint was reported/);
+});
+
+test('L30.1 saved task recovery reports only recognized states and never offers continuation', () => {
+  const html = renderRecovery({ savedTask: { status: 'awaiting_approval', approvalStates: ['pending', 'pending', 'private-value'] } });
+  assert.match(html, /Waiting for approval/);
+  assert.match(html, /Recorded approvals · Pending/);
+  assert.match(html, /Continuation is unavailable/);
+  assert.doesNotMatch(html, /Pending, Pending|private-value|button|>Resume</);
+  assert.match(renderRecovery({ savedTask: { status: 'failed_interrupted', approvalStates: [] } }), /server recorded the interruption/i);
+  assert.match(renderRecovery({ savedTask: { status: 'cancelled', approvalStates: [] } }), /server recorded cancellation/i);
+  assert.match(renderRecovery({ savedTask: { status: 'unknown-value', approvalStates: [] } }), /Status unknown/);
+  assert.doesNotMatch(renderRecovery({ withheld: true, savedTask: { status: 'completed', approvalStates: [] } }), /Saved task state/);
+});
 test('withheld response never renders sensitive content, sources or copy control',()=>{const message={id:'x',role:'assistant',content:'synthetic-secret',timestamp:'',withheld:true,sources:[{document_id:'s'}],toolEvents:[{type:'tool_result',tool:'calculator',success:true,summary:'tool-secret'}],plan:{taskId:'t',objective:'plan-secret',steps:[{id:'s'}]}};const html=renderToStaticMarkup(React.createElement(m.exports.MessageItem,{message}));assert.match(html,/response is withheld/i);assert.doesNotMatch(html,/synthetic-secret|source-secret|tool-secret|plan-secret/);assert.doesNotMatch(html,/>Copy</)});
+test('a knowledge answer without citations shows recovery guidance without labeling it verified', () => {
+ const message = { id: 'no-evidence', role: 'assistant', timestamp: '', content: 'Sources do not establish an answer.',
+   localKnowledge: { state: 'insufficient', citations: [] } };
+ const html = renderToStaticMarkup(React.createElement(m.exports.MessageItem, { message }));
+ assert.match(html, /No verified citations for this answer.*ask a more specific question/);
+ assert.doesNotMatch(html, /Verified source citations|Inspect evidence/);
+});
 
 test('visual observations render as inert text and removed images have no preview', () => {
  const render = message => renderToStaticMarkup(React.createElement(m.exports.MessageItem, {message}));
@@ -42,6 +88,52 @@ test('failed stream renders partial text and an error without offering retry', (
  assert.match(html, /Partial answer/);
  assert.match(html, /Outcome uncertain/);
  assert.doesNotMatch(html, />Retry</);
+});
+
+test('local activity distinguishes acknowledgement, reported stages and pending reconciliation', () => {
+ const render = message => renderToStaticMarkup(React.createElement(m.exports.MessageItem, {message}));
+ const preview = { id: 'preview', role: 'assistant', timestamp: '', content: '', isStreaming: true, localPreview: true };
+ assert.match(render(preview), /Waiting for acknowledgement/);
+ const active = { ...preview, localActivity: [{ stage: 'accepted' }, { stage: 'planning' }, { stage: 'tool_selected' }],
+   localAgentStatus: 'tool_selected' };
+ assert.match(render(active), /Request received.*Planning.*Tool selected/);
+ assert.doesNotMatch(render(active), /Calculator selected/);
+ const checking = render({ ...active, isStreaming: false, checkingLocalOutcome: true });
+ assert.match(checking, /Checking saved outcome/);
+ assert.doesNotMatch(checking, /Response completed|>Copy</);
+});
+
+test('saved tool activity deduplicates confirmed invocations and omits unsafe details', () => {
+ const id = '00000000-0000-0000-0000-000000000001';
+ const result = { type: 'tool_result', tool: 'calculator', success: true, invocation_id: id,
+   arguments: { secret: 'private argument' }, summary: 'private stack trace' };
+ const message = { id: 'answer', role: 'assistant', timestamp: '', content: 'Confirmed answer',
+   activityFromHistory: true, toolEvents: [result, result, { type: 'tool_result', tool: 'private/name', success: false }] };
+ const html = renderToStaticMarkup(React.createElement(m.exports.MessageItem, {message}));
+ assert.match(html, /Saved activity.*Finished with errors/);
+ assert.equal((html.match(/Calculator · Completed/g) ?? []).length, 1);
+ assert.match(html, /Tool \(name unavailable\) · Failed/);
+ assert.doesNotMatch(html, /private|invocation_id|00000000/);
+});
+
+test('history does not infer tool use from answer text or show activity for a withheld response', () => {
+ const message = { id: 'answer', role: 'assistant', timestamp: '', content: 'This answer mentions Calculator.', activityFromHistory: true };
+ const render = value => renderToStaticMarkup(React.createElement(m.exports.MessageItem, { message: value }));
+ assert.match(render(message), /No saved activity details were reported/);
+ assert.doesNotMatch(render(message), /Calculator · Completed/);
+ assert.doesNotMatch(render({ ...message, withheld: true }), /Saved activity|Calculator/);
+ assert.match(render({ ...message, role: 'user', localTurn: { state: 'cancelled' } }), /Response cancelled/);
+ assert.match(render({ ...message, role: 'user', localTurn: { state: 'completed' } }), /Response completed/);
+});
+
+test('approval waits and disconnected workflows remain distinct from completion', () => {
+ const message = { id: 'answer', role: 'assistant', timestamp: '', content: '', isStreaming: false };
+ const render = workflowStatus => renderToStaticMarkup(React.createElement(m.exports.MessageItem, { message: { ...message, workflowStatus } }));
+ assert.match(render('awaiting_approval'), /Waiting for approval/);
+ assert.doesNotMatch(render('awaiting_approval'), /approved|Workflow completed/i);
+ assert.match(render('executing'), /Workflow outcome unconfirmed/);
+ assert.match(render('interrupted'), /Response interrupted/);
+ assert.match(render('completed'), /Workflow completed/);
 });
 
 test('persisted local clarification tells the user how to name a result or supply units', () => {

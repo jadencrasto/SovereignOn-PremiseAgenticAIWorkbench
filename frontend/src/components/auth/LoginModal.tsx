@@ -50,7 +50,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({ isOpen, onClose, localDe
     setIsSubmitting(true);
     try {
       await changePasswordApi(currentPassword, newPassword);
-      setSuccess('Password updated successfully.');
+      setSuccess('Password updated. Sign in again with your new password.');
       setCurrentPassword('');
       setNewPassword('');
       setIsChangingPassword(false);

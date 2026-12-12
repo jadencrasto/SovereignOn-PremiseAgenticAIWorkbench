@@ -25,6 +25,7 @@ import logging
 from contextlib import AsyncExitStack
 from typing import AsyncIterator, List, Optional
 
+import anyio
 import httpx
 
 from backend.health.capabilities import model_key
@@ -37,20 +38,26 @@ from backend.models.base import (
 )
 
 logger = logging.getLogger(__name__)
+MODEL_TIMEOUT_MESSAGE = "Model request timed out"
 
 
 class OllamaProvider(BaseModelProvider):
     """Adapter for the locally-running Ollama inference server."""
 
-    def __init__(self, base_url: str, timeout: float = 120.0) -> None:
+    def __init__(self, base_url: str, timeout: float = 120.0, *,
+                 stream_idle_timeout: float = 120.0, stream_max_duration: float = 300.0) -> None:
         """
         Args:
             base_url: Ollama server URL, e.g. 'http://localhost:11434'.
                       Read from settings — never hardcoded.
-            timeout:  HTTP timeout in seconds for blocking calls.
+            timeout: HTTP timeout in seconds for non-streaming calls.
+            stream_idle_timeout: Seconds without model output during a streaming read.
+            stream_max_duration: Total wall-clock budget for one streaming request.
         """
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout
+        self._stream_idle_timeout = stream_idle_timeout
+        self._stream_max_duration = stream_max_duration
         # High-performance client with persistent connection pooling & keep-alive
         self._client = httpx.AsyncClient(
             base_url=self._base_url,
@@ -92,7 +99,7 @@ class OllamaProvider(BaseModelProvider):
         if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 404:
             return RuntimeError("Selected model is unavailable")
         if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
-            return RuntimeError("Model request timed out")
+            return RuntimeError(MODEL_TIMEOUT_MESSAGE)
         return RuntimeError("Model provider unavailable")
 
     async def chat(self, request: ChatRequest) -> ChatResponse:
@@ -112,22 +119,30 @@ class OllamaProvider(BaseModelProvider):
 
     async def chat_stream(self, request: ChatRequest) -> AsyncIterator[ChatChunk]:
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + self._timeout
+        started = loop.time()
+        deadline = started + self._stream_max_duration
+        idle_deadline = started + self._stream_idle_timeout
+        http_timeout = httpx.Timeout(connect=5.0, read=self._stream_idle_timeout, write=15.0, pool=5.0)
         try:
-            async with AsyncExitStack() as resources:
-                async with asyncio.timeout_at(deadline):
+            resources = AsyncExitStack()
+            try:
+                async with asyncio.timeout_at(min(deadline, idle_deadline)):
                     response = await resources.enter_async_context(
-                        self._client.stream("POST", "/api/chat", json=self._build_payload(request, stream=True))
+                        self._client.stream("POST", "/api/chat", json=self._build_payload(request, stream=True),
+                                            timeout=http_timeout)
                     )
                 response.raise_for_status()
                 lines = response.aiter_lines()
                 resources.push_async_callback(lines.aclose)
                 while True:
-                    # The deadline bounds the provider request without cancelling the SSE consumer.
-                    if loop.time() >= deadline:
+                    # Keep timeout scopes inside provider reads so they cannot cancel the caller while it handles a chunk.
+                    read_deadline = min(deadline, idle_deadline)
+                    if loop.time() >= read_deadline:
                         raise TimeoutError
-                    async with asyncio.timeout_at(deadline):
+                    async with asyncio.timeout_at(read_deadline):
                         line = await anext(lines, None)
+                    if loop.time() >= read_deadline:
+                        raise TimeoutError
                     if line is None:
                         raise RuntimeError("Model response interrupted")
                     if not line.strip():
@@ -140,6 +155,13 @@ class OllamaProvider(BaseModelProvider):
                     yield ChatChunk(delta=delta, done=done)
                     if done:
                         return
+                    # A validated output delta resets idle time. Blank lines and empty frames do not.
+                    # Consumer processing between reads is charged only to the total budget.
+                    if delta:
+                        idle_deadline = loop.time() + self._stream_idle_timeout
+            finally:
+                with anyio.CancelScope(shield=True):
+                    await resources.aclose()
         except (httpx.HTTPError, TimeoutError) as exc:
             raise self._http_error(exc) from exc
 

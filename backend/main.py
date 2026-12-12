@@ -514,6 +514,7 @@ async def _start_local_chat(app: FastAPI, stack: AsyncExitStack) -> None:
     from backend.health.routes import refresh_local_inventory
     from backend.local_dev import announce_viewer, new_viewer, runtime_settings, validate_profile
     from backend.local_history import LocalHistoryStore, LocalRetention, exclusive_history
+    from backend.local_investigations import InvestigationStore
     from backend.multimodal.local_images import LocalImages
     from backend.rag.local_knowledge import LocalKnowledge
     from backend.security.provenance_keystore import ProvenanceKeyRing
@@ -527,10 +528,12 @@ async def _start_local_chat(app: FastAPI, stack: AsyncExitStack) -> None:
     retention = LocalRetention(requested)
     app.state.local_retention = retention
     viewer, password = new_viewer()
+    app.state.local_investigations = None
     if retention.mode == "durable":
         retention.ensure_root()
         stack.enter_context(exclusive_history(retention.root))
         history = LocalHistoryStore(retention, viewer)
+        app.state.local_investigations = InvestigationStore(history.path)
         cfg = runtime_settings(requested, root, history_db=history.path)
         registry = ConversationRegistry(history.path, transaction_connection=history.borrow_connection)
         memory = ConversationMemory(sqlite_store=history, security_registry=registry, provenance_keys=history.keys)
@@ -608,8 +611,12 @@ async def _start_local_chat(app: FastAPI, stack: AsyncExitStack) -> None:
             "Knowledge questions use the authorized local sources."
         ),
     )
-    app.state.engine.set_planner(AgentPlanner(max_plan_steps=LOCAL_PLAN_LIMIT))
-    app.state.engine.set_plan_validator(PlanValidator(local_tools, max_plan_steps=LOCAL_PLAN_LIMIT))
+    planner = AgentPlanner(max_plan_steps=LOCAL_PLAN_LIMIT)
+    plan_validator = PlanValidator(local_tools, max_plan_steps=LOCAL_PLAN_LIMIT)
+    app.state.engine.set_planner(planner)
+    app.state.engine.set_plan_validator(plan_validator)
+    app.state.planner = planner
+    app.state.plan_validator = plan_validator
     app.state.local_inventory_lock = Lock()
     app.state.local_chat_runs = local_runs = LocalChatRuns()
     app.state.local_document_intake = Lock()

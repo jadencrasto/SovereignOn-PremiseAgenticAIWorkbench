@@ -27,7 +27,10 @@ const { MessageItem } = load('components/chat/MessageItem.tsx', {
   './MarkdownContent': { MarkdownContent: () => React.createElement('div', null, 'active Markdown renderer') },
   './SourceCard': { SourceCard: () => React.createElement('div', null, 'unrelated source card') },
 });
-const { MessageList } = load('components/chat/MessageList.tsx', { './MessageItem': { MessageItem } });
+const { MessageList } = load('components/chat/MessageList.tsx', {
+  './MessageItem': { MessageItem },
+  './EvidenceInspection': { EvidenceInspection: () => null },
+});
 
 const fence = '```';
 const csvName = 'verified-readings.csv';
@@ -148,6 +151,19 @@ test('successful and interrupted plans retain the transient file disclosure', ()
   ] }, workflowStatus: 'interrupted' }));
   assert.match(interrupted, />Interrupted</);
   assert.doesNotMatch(interrupted, />Running<|Workflow completed/);
+});
+
+test('L30.1 a disconnected file workflow retains completed steps but does not infer its pending step never ran', () => {
+  const html = render(message('', { clientInterrupted: true, workflowStatus: 'interrupted',
+    plan: { ...plan, steps: [
+      { ...plan.steps[0], status: 'completed' },
+      { ...plan.steps[1], status: 'running' },
+      { ...plan.steps[2], status: 'pending' },
+    ] } }));
+  assert.match(html, />Completed</);
+  assert.match(html, /Step outcome unconfirmed/);
+  assert.match(html, />Status unknown</);
+  assert.doesNotMatch(html, />Not run<|>Failed<|Workflow completed/);
 });
 
 test('long filenames and wide verified evidence have bounded readable regions', () => {

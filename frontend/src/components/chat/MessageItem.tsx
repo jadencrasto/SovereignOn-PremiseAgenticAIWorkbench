@@ -5,12 +5,17 @@
  */
 
 import React, { useState } from 'react';
-import type { ChatMessage, LocalDocumentLocator, ToolEvent } from '../../types';
+import type { ChatMessage, LocalDocumentLocator, LocalKnowledgeResult, ToolEvent } from '../../types';
 
 function documentPosition(locator: LocalDocumentLocator): string {
   if (locator.format === 'xlsx') {
+    if (!locator.sheet || !(locator.cell || locator.range)) return 'location unavailable';
     return `${locator.sheet} · ${locator.cell ? `cell ${locator.cell}` : `range ${locator.range}`}`;
   }
+  if ((locator.format !== 'docx' && locator.format !== 'pdf') ||
+      (locator.format === 'pdf' && !locator.page) ||
+      (locator.table !== undefined ? !locator.table || !locator.row
+        : locator.format === 'pdf' ? !locator.block : !locator.paragraph)) return 'location unavailable';
   const position = locator.table !== undefined
     ? `table ${locator.table}, row ${locator.row}${locator.column !== undefined ? `, column ${locator.column}` : ''}`
     : locator.format === 'pdf' ? `block ${locator.block}` : `paragraph ${locator.paragraph}`;
@@ -18,120 +23,118 @@ function documentPosition(locator: LocalDocumentLocator): string {
 }
 import { MarkdownContent } from './MarkdownContent';
 import { SourceCard } from './SourceCard';
-import { Copy, Check, AlertTriangle, CheckCircle2 } from 'lucide-react';
+import { Copy, Check, AlertTriangle } from 'lucide-react';
 import { PlanTimeline } from '../agent/PlanTimeline';
 import { ApprovalCard } from '../agent/ApprovalCard';
 
+type Citation = LocalKnowledgeResult['citations'][number];
+
+function revealCitation(messageId: string, number: number) {
+  const source = document.getElementById(`evidence-${messageId}-${number}`) as HTMLDetailsElement | null;
+  if (!source) return;
+  source.open = true;
+  source.querySelector('summary')?.focus();
+}
+
 interface MessageItemProps {
   message: ChatMessage;
+  draftEvidenceAction?: React.ReactNode;
+  renderEvidence?: (citation: Citation, location: string, renderDetails: (verified: Citation) => React.ReactNode) => React.ReactNode;
+  onCloseEvidence?: (number: number) => void;
   onRetry?: (content: string) => void;
   onApprove?: (taskId: string) => void;
   onReject?: (taskId: string) => void;
 }
 
-const ToolActivity: React.FC<{ events: ToolEvent[]; isStreaming?: boolean }> = ({ events, isStreaming }) => {
-  const [expanded, setExpanded] = useState(false);
-  if (!events || events.length === 0) return null;
-
-  const completedTools = events.filter((e) => e.type === 'tool_result');
-  // Match starts and results in order: the same tool may be invoked repeatedly.
-  const outstanding = new Map<string, number>();
-  for (const event of events) {
-    const count = outstanding.get(event.tool) || 0;
-    if (event.type === 'tool_start') outstanding.set(event.tool, count + 1);
-    else if (event.type === 'tool_result' && count > 0) outstanding.set(event.tool, count - 1);
-  }
-  const runningTool = [...outstanding.values()].some(count => count > 0);
-  const unknownResult = completedTools.some(event => event.success !== true && event.success !== false);
-
-  const formatToolName = (tool: string) => {
-    switch (tool) {
-      case 'document_search':
-        return 'BENCHMARK_RAG_SEARCH';
-      case 'file_read':
-        return 'WORKSPACE_FILE_INGEST';
-      case 'calculator':
-        return 'Calculator';
-      case 'unit_conversion':
-        return 'Unit conversion';
-      case 'xlsx_report':
-        return 'XLSX_COMPLIANCE_BUILDER';
-      case 'file_write':
-        return 'SANDBOX_FILE_WRITE';
-      case 'artifact_verifier':
-        return 'CRYPTO_SHA256_VERIFIER';
-      default:
-        return tool.toUpperCase();
-    }
-  };
-
-  return (
-    <div className="mb-4 border border-blue-100 rounded-lg bg-blue-50/30 font-sans text-xs">
-      <button type="button"
-        onClick={() => setExpanded(!expanded)}
-        aria-expanded={expanded}
-        className="w-full flex items-center justify-between p-3 bg-blue-50/50 border-b border-blue-100 cursor-pointer hover:bg-blue-100/50 transition-colors rounded-t-lg"
-      >
-        <div className="flex items-center gap-2">
-          <span className="px-2 py-0.5 bg-blue-500 text-white font-semibold text-[10px] rounded-full">
-            {runningTool ? (isStreaming ? 'Running' : 'Outcome uncertain') : completedTools.some(e => e.success === false) ? 'Finished with errors' : unknownResult ? 'Outcome unknown' : 'Results received'}
-          </span>
-          <span className="font-semibold text-blue-700 tracking-tight">
-            Tool Pipeline ({completedTools.length} actions)
-          </span>
-        </div>
-        <span className="text-[10px] font-medium text-blue-600">
-          {expanded ? 'Hide Logs' : 'View Logs'}
-        </span>
-      </button>
-
-      {!expanded && completedTools.length > 0 && (
-        <div className="p-2.5 flex flex-wrap gap-2 bg-blue-50/30 rounded-b-lg">
-          {completedTools.map((ev, i) => (
-            <span
-              key={i}
-              className="inline-flex items-center gap-1.5 px-2 py-1 bg-white border border-blue-100 rounded-md text-[11px] font-medium text-blue-700 shadow-sm"
-            >
-              {ev.success !== true ? <AlertTriangle className="w-3.5 h-3.5 text-red-600" /> : <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />}
-              <span>{formatToolName(ev.tool)}</span>
-            </span>
-          ))}
-        </div>
-      )}
-
-      {expanded && (
-        <div className="p-3 space-y-2 bg-white rounded-b-lg border-t border-blue-100">
-          {events.map((event, idx) => (
-            <div key={idx} className="flex items-start gap-2 text-[11px]">
-              {event.type === 'tool_start' ? (
-                <>
-                  <span className="w-2 h-2 rounded-full bg-blue-500 mt-1 shrink-0" />
-                  <div>
-                    <span className="font-semibold text-blue-600">
-                      Running {formatToolName(event.tool)}
-                    </span>
-                  </div>
-                </>
-              ) : (
-                <>
-                  {event.success !== true ? <AlertTriangle className="w-3.5 h-3.5 text-red-600 shrink-0 mt-0.5" /> : <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0 mt-0.5" />}
-                  <div>
-                    <span className="font-semibold text-slate-700">
-                      {event.success === true ? 'Completed' : event.success === false ? 'Failed' : 'Outcome unknown for'} {formatToolName(event.tool)}
-                    </span>
-                    {event.summary && (
-                      <span className="ml-2 text-slate-600">{event.summary}</span>
-                    )}
-                  </div>
-                </>
-              )}
-            </div>
-          ))}
-        </div>
-      )}
-    </div>
-  );
+const toolLabels: Record<string, string> = {
+  calculator: 'Calculator', unit_conversion: 'Unit conversion', document_search: 'Document search',
+  file_read: 'Read document', file_list: 'List documents', file_write: 'Write file',
+  docx_create: 'Create Word document', xlsx_report: 'Create spreadsheet',
+  artifact_verifier: 'Artifact verification', code_execution: 'Code execution',
+  knowledge_graph: 'Knowledge graph search', model_scan: 'Model inventory',
+  hardware_status: 'Hardware status', security_diagnostics: 'Security diagnostics',
 };
+
+function toolLabel(name: string) {
+  return Object.hasOwn(toolLabels, name) ? toolLabels[name] : 'Tool (name unavailable)';
+}
+
+function localStageLabel(stage: NonNullable<ChatMessage['localActivity']>[number]) {
+  switch (stage.stage) {
+    case 'accepted': return 'Request received';
+    case 'planning': return 'Planning';
+    case 'tool_selected': return stage.tool ? toolLabel(stage.tool) + ' selected' : 'Tool selected';
+    case 'analyzing_image': return 'Analyzing image';
+    case 'awaiting_model': return 'Waiting for Ollama to respond';
+    case 'retrieving_evidence': return 'Checking selected sources';
+    case 'comparing_evidence': return 'Comparing cited measurements';
+    case 'drafting': return 'Assembling evidence draft';
+  }
+}
+
+function numericSummary(event: ToolEvent) {
+  if (event.success !== true || (event.tool !== 'calculator' && event.tool !== 'unit_conversion')) return;
+  const summary = event.summary;
+  if (typeof summary === 'string' && summary.length <= 100 &&
+      /^Result: [0-9+.,eE-]+(?: (?:mm|cm|m|km|g|kg|s|min|h))?$/.test(summary) && !/[\r\n]/.test(summary)) return summary;
+}
+
+function ToolActivity({ message }: { message: ChatMessage }) {
+  const calls: { tool: string; id?: string; result?: ToolEvent }[] = [];
+  for (const event of message.toolEvents ?? []) {
+    if (!event || typeof event.tool !== 'string' || (event.type !== 'tool_start' && event.type !== 'tool_result')) continue;
+    const id = typeof event.invocation_id === 'string' && /^[a-f0-9-]{36}$/.test(event.invocation_id)
+      ? event.invocation_id : undefined;
+    const matched = id ? calls.find(call => call.id === id)
+      : event.type === 'tool_result' ? calls.find(call => !call.id && call.tool === event.tool && !call.result) : undefined;
+    if (matched) {
+      if (matched.tool === event.tool && !matched.result && event.type === 'tool_result') matched.result = event;
+    } else {
+      calls.push({ tool: event.tool, id, ...(event.type === 'tool_result' ? { result: event } : {}) });
+    }
+  }
+
+  const stages = message.localActivity ?? [];
+  const latest = message.localAgentStatus
+    ? localStageLabel({ stage: message.localAgentStatus, tool: message.localSelectedTool })
+    : stages.length ? localStageLabel(stages[stages.length - 1]) : undefined;
+  if (!calls.length && !message.localPreview && !message.activityFromHistory) return null;
+
+  const pending = calls.some(call => !call.result);
+  const resultStatus = pending ? message.isStreaming ? 'Running' : 'Outcome uncertain'
+    : calls.some(call => call.result?.success === false) ? 'Finished with errors'
+      : calls.some(call => call.result?.success !== true) ? 'Outcome unknown' : calls.length ? 'Results received' : undefined;
+  const headline = message.checkingLocalOutcome ? 'Checking saved outcome'
+    : pending ? resultStatus
+      : message.isStreaming && latest ? latest
+        : resultStatus ?? (message.isStreaming ? 'Waiting for acknowledgement' : 'Details unavailable');
+
+  return <details className="mt-3 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs">
+    <summary className="cursor-pointer text-slate-700 focus-visible:outline">
+      {message.activityFromHistory ? 'Saved activity' : 'Request activity'} · <strong aria-live={message.localPreview ? 'polite' : undefined}>{headline}</strong>
+    </summary>
+    <div className="mt-2 max-h-48 space-y-2 overflow-y-auto">
+      {message.checkingLocalOutcome && <p role="status">The stream ended. Checking conversation history for the server-confirmed outcome.</p>}
+      {!!stages.length && !message.activityFromHistory && <p>Last stage reported by the stream: {latest}. Check saved history for the final outcome.</p>}
+      {!!stages.length && <ol aria-label="Reported stages" className="list-decimal space-y-1 pl-4">
+        {stages.map((stage, index) => <li key={index}>{localStageLabel(stage)}</li>)}
+      </ol>}
+      {!!calls.length && <ol aria-label="Reported tool invocations" className="list-decimal space-y-1 pl-4">
+        {calls.map((call, index) => {
+          const summary = call.result && numericSummary(call.result);
+          return <li key={call.id ?? index}>
+            {toolLabel(call.tool)} · {call.result?.success === true ? 'Completed'
+              : call.result?.success === false ? 'Failed'
+                : call.result ? 'Outcome unknown' : message.isStreaming ? 'Running' : 'Outcome uncertain'}
+            {summary && <span> · {summary}</span>}
+          </li>;
+        })}
+      </ol>}
+      {message.activityFromHistory && !calls.length && <p>No saved activity details were reported for this response.</p>}
+      {pending && !message.isStreaming && <p>A tool started without a recorded outcome. Its effects may be unknown.</p>}
+    </div>
+  </details>;
+}
 
 function FileAnswer({ message }: { message: ChatMessage }) {
   const deterministic = !message.error && !message.isStreaming && message.model_used === 'Deterministic file analysis';
@@ -166,9 +169,34 @@ function FileAnswer({ message }: { message: ChatMessage }) {
   );
 }
 
-export const MessageItem: React.FC<MessageItemProps> = ({ message, onRetry, onApprove, onReject }) => {
+const savedTaskLabels: Record<string, string> = {
+  pending: 'Pending', planning: 'Planning', awaiting_approval: 'Waiting for approval', executing: 'Executing',
+  completed: 'Completed', failed: 'Failed', failed_timeout: 'Timed out',
+  failed_interrupted: 'Interrupted', cancelled: 'Cancelled',
+};
+const savedApprovalLabels: Record<string, string> = {
+  pending: 'Pending', approved: 'Approved', consumed: 'Consumed', rejected: 'Rejected', expired: 'Expired',
+};
+
+function SavedTaskStatus({ task }: { task: NonNullable<ChatMessage['savedTask']> }) {
+  const label = Object.hasOwn(savedTaskLabels, task.status) ? savedTaskLabels[task.status] : 'Status unknown';
+  const approvals = Array.isArray(task.approvalStates)
+    ? [...new Set(task.approvalStates)].filter(state => typeof state === 'string' && Object.hasOwn(savedApprovalLabels, state))
+    : [];
+  return <aside aria-label="Saved task state" className="mx-2 my-2 space-y-1 rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-600">
+    <p className="font-medium">Saved task state · {label}</p>
+    {task.status === 'failed_interrupted' && <p>The server recorded the interruption. Individual operation outcomes may still be unknown.</p>}
+    {task.status === 'cancelled' && <p>The server recorded cancellation. Operations already started may have taken effect.</p>}
+    {approvals.length > 0 && <p>Recorded approvals · {approvals.map(state => savedApprovalLabels[state]).join(', ')}</p>}
+    <p>Open Agent Tasks to refresh authorized task metadata. Continuation is unavailable.</p>
+  </aside>;
+}
+
+export const MessageItem: React.FC<MessageItemProps> = ({ message, draftEvidenceAction, renderEvidence, onCloseEvidence, onRetry, onApprove, onReject }) => {
   const [copied, setCopied] = useState(false);
   const isUser = message.role === 'user';
+
+  if (message.savedTask && !message.withheld) return <SavedTaskStatus task={message.savedTask} />;
 
   const handleCopy = async () => {
     try {
@@ -216,7 +244,7 @@ export const MessageItem: React.FC<MessageItemProps> = ({ message, onRetry, onAp
           <div className="p-4 rounded-2xl rounded-tr-sm bg-blue-500 text-white font-sans text-sm leading-relaxed shadow-sm">
             <p className="whitespace-pre-wrap">{message.content}</p>
           </div>
-          {message.localTurn && message.localTurn.state !== 'completed' && (
+          {!message.withheld && message.localTurn && (
             <p role="status" className="mt-1 text-xs text-slate-600">
               {message.localTurn.state === 'failed' ? ({
                 LOCAL_DRAFT_UNSUPPORTED_EVIDENCE: 'The selected sources do not support that finding. The draft is unchanged.',
@@ -251,8 +279,17 @@ export const MessageItem: React.FC<MessageItemProps> = ({ message, onRetry, onAp
                 LOCAL_KNOWLEDGE_QUESTION: 'Ask a local knowledge question of 1 to 600 characters with at most four parts.',
                 LOCAL_KNOWLEDGE_CHANGED: 'Selected local sources changed. Submit a new question with current sources.',
               } as Record<string, string>)[message.localTurn.error_code || ''] || 'The response could not be completed.'
-                : { running: 'Response running', cancelled: 'Response cancelled', waiting_clarification: 'Waiting for your choice',
+                : { running: 'Response running', completed: 'Response completed', cancelled: 'Response cancelled', waiting_clarification: 'Waiting for your choice',
                     interrupted: 'Response interrupted' }[message.localTurn.state]}
+            </p>
+          )}
+          {!message.withheld && message.localTurn && (
+            <p className="mt-1 text-xs text-slate-600">
+              Saved turn · Attempt {message.localTurn.attempt}
+              {message.localTurn.plan_revision !== undefined && ` · Plan revision ${message.localTurn.plan_revision}`}
+              {message.localTurn.state === 'interrupted' && '. The server recorded an interruption. The final result and any unreported operations remain unconfirmed. Continuation eligibility has not been confirmed.'}
+              {message.localTurn.state === 'cancelled' && '. The server recorded cancellation. Operations already started may have taken effect.'}
+              {message.localTurn.state === 'interrupted' && !message.localTurn.workflow_progress?.length && ' No workflow checkpoint was reported.'}
             </p>
           )}
           {message.localTurn?.workflow_progress?.length && !message.withheld ? (
@@ -275,11 +312,13 @@ export const MessageItem: React.FC<MessageItemProps> = ({ message, onRetry, onAp
   }
 
   // Assistant Message (White & Light Blue Terminal Output)
-  const hasToolEvents = !message.withheld && message.toolEvents && message.toolEvents.length > 0;
   const plan = !message.withheld && message.plan && message.plan.steps.length > 0 ? (
     <PlanTimeline taskId={message.plan.taskId} objective={message.plan.objective} steps={message.plan.steps}
-      fileAnalysis={message.textFileAnswer} ended={!message.isStreaming} />
+      fileAnalysis={message.textFileAnswer} ended={!message.isStreaming} receptionInterrupted={message.clientInterrupted} />
   ) : null;
+  const partial = message.clientInterrupted || message.workflowStatus === 'interrupted' ||
+    message.workflowStatus === 'failed' || message.workflowStatus === 'cancelled' ||
+    (!message.isStreaming && (message.workflowStatus === 'planning' || message.workflowStatus === 'executing' || message.workflowStatus === 'awaiting_approval'));
 
   return (
     <div className="flex flex-col gap-2 max-w-5xl mx-auto px-2 py-3 font-sans">
@@ -317,24 +356,24 @@ export const MessageItem: React.FC<MessageItemProps> = ({ message, onRetry, onAp
             ) : message.fileName && <p className="mb-1 font-semibold text-slate-800 [overflow-wrap:anywhere]">
               {message.fileSource ? 'Source ' + message.fileSource + ' · ' : ''}{message.fileName}
             </p>}
-            <p>File results are available in this view only.</p>
+            <p>File results are available in this view only. These attachments have no saved revision to inspect.</p>
           </div>
         )}
         {message.withheld ? (
           <p role="status" className="text-sm text-slate-600">{message.localKnowledge?.state === 'unavailable'
-            ? 'Local evidence is unavailable. A source may have changed or been removed.'
+            ? 'Local evidence is unavailable. A source may have changed or been removed. Check Local knowledge and ask again with current sources.'
             : 'This response is withheld because its source access cannot be verified.'}</p>
         ) : message.error ? (
           <div className="space-y-3">
             <div className="flex items-center gap-2 font-semibold text-sm text-rose-600">
               <AlertTriangle className="w-4 h-4" />
-              <span>{message.textFileAnswer && message.plan ? 'File workflow incomplete' : 'Response failed'}</span>
+              <span>{message.textFileAnswer && message.plan ? 'File workflow incomplete'
+                : message.workflowStatus === 'interrupted' ? 'Response interrupted' : 'Response failed'}</span>
             </div>
             <p role="alert" className="text-sm bg-rose-50 p-3 rounded-lg border border-rose-100 [overflow-wrap:anywhere]">
               {message.errorMessage || message.content}
             </p>
-            {hasToolEvents && <ToolActivity events={message.toolEvents!} isStreaming={false} />}
-            {message.textFileAnswer && plan}
+            {plan}
             {message.errorMessage && message.content && (
               <div className="font-sans text-slate-800">
                 <p className="text-xs font-medium text-slate-600">Partial response</p>
@@ -354,27 +393,27 @@ export const MessageItem: React.FC<MessageItemProps> = ({ message, onRetry, onAp
         ) : (
           <>
             {message.workflowStatus && <p role="status" className="mb-3 text-xs font-medium text-slate-600">
-              {({ planning: 'Planning', executing: 'Executing', awaiting_approval: 'Waiting for approval',
+              {!message.isStreaming && (message.workflowStatus === 'planning' || message.workflowStatus === 'executing')
+                ? 'Workflow outcome unconfirmed.' : ({ planning: 'Planning', executing: 'Executing', awaiting_approval: 'Waiting for approval',
                 completed: 'Workflow completed', failed: 'Workflow failed', cancelled: 'Workflow cancelled; an operation already started may require review.',
                 interrupted: 'Response interrupted; an operation already started may require review.' })[message.workflowStatus]}
             </p>}
-            {/* Tool Activity Timeline */}
-            {hasToolEvents && <ToolActivity events={message.toolEvents!} isStreaming={message.isStreaming} />}
+            {partial && message.content && <p className="mb-2 text-xs font-medium text-slate-600">Partial response</p>}
             {message.imageProgress && !message.isStreaming && message.content && (
               <p className="mb-2 text-xs text-slate-600">AI-generated image interpretation</p>
             )}
             {plan}
 
             {/* Approval Card */}
-            {!message.withheld && message.pendingApproval && onApprove && onReject && (
+            {!message.withheld && !message.clientInterrupted && message.workflowStatus === 'awaiting_approval' && message.pendingApproval && onApprove && onReject && (
               <ApprovalCard
                 taskId={message.pendingApproval.task_id}
                 stepId={message.pendingApproval.step_id}
                 approvalId={message.pendingApproval.approval_id}
-                toolName={message.pendingApproval.tool_name}
-                arguments={message.pendingApproval.arguments_hash ? (message.pendingApproval as any).arguments || {} : {}}
+                toolName={toolLabel(message.pendingApproval.tool_name)}
+                arguments={{}}
                 riskLevel={message.pendingApproval.risk_level}
-                reason={message.pendingApproval.reason}
+                reason="This step is waiting for approval."
                 expiresAt={message.pendingApproval.expires_at}
                 onApprove={onApprove}
                 onReject={onReject}
@@ -387,13 +426,15 @@ export const MessageItem: React.FC<MessageItemProps> = ({ message, onRetry, onAp
                   <>
                     <p className="mb-2 text-xs font-medium text-slate-600">Local knowledge</p>
                     <p className="whitespace-pre-wrap break-words text-sm">{message.content}</p>
+                    {!message.localKnowledge.citations.length && !message.isStreaming &&
+                      <p className="mt-2 text-xs text-slate-600">No verified citations for this answer. Check your source selection or ask a more specific question.</p>}
                   </>
                 ) : message.localVisual ? <p className="whitespace-pre-wrap break-words text-sm">{message.content}</p>
                   : message.textFileAnswer ? <FileAnswer message={message} />
                   : <MarkdownContent content={message.content} />}
               </div>
             ) : (
-              message.isStreaming && (
+              message.isStreaming && !message.localPreview && (
                 <div className="flex items-center gap-2 text-sm text-blue-600 py-2 font-medium">
                   <span className="w-2.5 h-2.5 rounded-full bg-blue-500 animate-pulse" />
                   <span>
@@ -401,15 +442,7 @@ export const MessageItem: React.FC<MessageItemProps> = ({ message, onRetry, onAp
                       uploading: 'Uploading image…',
                       analyzing_image: 'Analyzing image…',
                       reasoning: 'Preparing image answer…',
-                    }[message.imageProgress] : message.localAgentStatus === 'drafting' ? 'Assembling evidence draft.'
-                      : message.localAgentStatus === 'analyzing_image' ? 'Analyzing image.'
-                      : message.localAgentStatus === 'awaiting_model' ? 'Waiting for Ollama to respond.'
-                      : message.localAgentStatus === 'retrieving_evidence' ? 'Checking selected sources.'
-                      : message.localAgentStatus === 'comparing_evidence' ? 'Comparing cited measurements.'
-                      : message.localAgentStatus === 'planning' ? 'Planning…'
-                      : message.localAgentStatus === 'tool_selected' && !hasToolEvents
-                        ? (message.localSelectedTool === 'unit_conversion' ? 'Unit conversion selected' : 'Calculator selected')
-                        : hasToolEvents ? 'Running tools...' : 'Thinking...'}
+                    }[message.imageProgress] : 'Waiting for a response…'}
                   </span>
                 </div>
               )
@@ -429,6 +462,15 @@ export const MessageItem: React.FC<MessageItemProps> = ({ message, onRetry, onAp
           {message.localPreview && message.content && <p className="mt-2 text-xs text-slate-600">Streaming preview</p>}
           </>
         )}
+        {!message.withheld && message.clientInterrupted && (
+          <p role="status" className="mt-3 text-xs text-slate-600">
+            Response reception ended before confirmation. Server cancellation and the final result are unconfirmed.
+            {' '}Reopen the conversation to check saved history. Continuation eligibility has not been confirmed.
+          </p>
+        )}
+        {!message.withheld && message.activityFromHistory && message.workflowStatus === 'interrupted' && (
+          <p className="mt-3 text-xs text-slate-600">History records an interrupted response. The final result and any unreported operations remain unconfirmed.</p>
+        )}
 
         {!message.withheld && message.localKnowledge?.coverage && (
           <ul aria-label="Evidence by question part" className="mt-3 space-y-2 border-t border-slate-200 pt-2 text-xs">
@@ -441,10 +483,7 @@ export const MessageItem: React.FC<MessageItemProps> = ({ message, onRetry, onAp
                 {' · '}{part.question}
                 {part.citations.map(number => (
                   <a key={number} className="ml-1 underline" href={`#evidence-${message.id}-${number}`}
-                    onClick={() => {
-                      const source = document.getElementById(`evidence-${message.id}-${number}`) as HTMLDetailsElement | null;
-                      if (source) source.open = true;
-                    }}>[{number}]</a>
+                    aria-label={`Go to citation ${number}`} onClick={() => revealCitation(message.id, number)}>[{number}]</a>
                 ))}
                 {part.fields?.length ? (
                   <ul aria-label="Attributed source values" className="mt-1 space-y-1 text-slate-700">
@@ -455,10 +494,7 @@ export const MessageItem: React.FC<MessageItemProps> = ({ message, onRetry, onAp
                         {[...field.equipment, ...field.conditions].map(label => ` · ${label}`).join('')}
                         {' · '}
                         <a className="underline" href={`#evidence-${message.id}-${field.citation}`}
-                          onClick={() => {
-                            const source = document.getElementById(`evidence-${message.id}-${field.citation}`) as HTMLDetailsElement | null;
-                            if (source) source.open = true;
-                          }}>
+                          onClick={() => revealCitation(message.id, field.citation)}>
                           {field.document_locator ? documentPosition(field.document_locator)
                             : `line ${field.line}${field.column !== undefined ? `, column ${field.column}` : ''}`}
                         </a>
@@ -472,15 +508,14 @@ export const MessageItem: React.FC<MessageItemProps> = ({ message, onRetry, onAp
         )}
         {!message.withheld && message.localKnowledge && message.localKnowledge.citations.length > 0 && (
           <section aria-label="Verified local citations" className="mt-3 space-y-2">
-            {message.localKnowledge.citations.map(citation => (
-              <details id={`evidence-${message.id}-${citation.number}`} key={citation.passage_id}
-                className="rounded-lg border border-slate-200 p-2 text-xs">
-                <summary className="cursor-pointer break-words font-medium">
-                  [{citation.number}] {citation.label} · {citation.document_locator
-                    ? documentPosition(citation.document_locator)
-                    : citation.line_end && citation.line_end > citation.line
-                      ? `lines ${citation.line}–${citation.line_end}` : `line ${citation.line}`} · revision {citation.revision}
-                </summary>
+            <h3 className="text-xs font-semibold text-slate-700">Verified source citations</h3>
+            {renderEvidence && <p className="text-xs text-slate-600">Expand a source to inspect the passage cited by this answer.</p>}
+            {message.localKnowledge.citations.map(citation => {
+              const location = citation.document_locator ? documentPosition(citation.document_locator)
+                : !Number.isSafeInteger(citation.line) || citation.line < 1 ? 'location unavailable'
+                  : citation.line_end && citation.line_end > citation.line
+                    ? `lines ${citation.line}–${citation.line_end}` : `line ${citation.line}`;
+              const renderDetails = (citation: Citation) => <>
                 {citation.sections?.length ? <p className="mt-2 break-words font-medium">
                   {citation.sections.map(section => citation.document_locator ? section.title
                     : `${section.title} (line ${section.line})`).join(' / ')}
@@ -502,8 +537,16 @@ export const MessageItem: React.FC<MessageItemProps> = ({ message, onRetry, onAp
                     within_range: 'Requested value within source range',
                   })[reason]).join(' · ')}
                 </p> : null}
-              </details>
-            ))}
+              </>;
+              return <details id={`evidence-${message.id}-${citation.number}`} key={citation.passage_id}
+                onToggle={event => { if (!event.currentTarget.open) onCloseEvidence?.(citation.number); }}
+                className="rounded-lg border border-slate-200 p-2 text-xs">
+                <summary className="cursor-pointer break-words font-medium">
+                  [{citation.number}] {citation.label} · {location} · revision {citation.revision}
+                </summary>
+                {renderEvidence ? renderEvidence(citation, location, renderDetails) : renderDetails(citation)}
+              </details>;
+            })}
           </section>
         )}
 
@@ -520,10 +563,12 @@ export const MessageItem: React.FC<MessageItemProps> = ({ message, onRetry, onAp
             </div>
           </div>
         )}
+        {!message.withheld && <ToolActivity message={message} />}
+        {!message.withheld && draftEvidenceAction}
       </div>
 
       {/* Copy / Actions Footer */}
-      {!message.withheld && !message.isStreaming && !message.error && message.content && (
+      {!message.withheld && !message.localPreview && !message.isStreaming && !message.error && !partial && message.content && (
         <div className="flex items-center justify-end gap-2 mt-1">
           <button
             onClick={handleCopy}

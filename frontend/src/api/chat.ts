@@ -289,8 +289,8 @@ export async function cancelLocalTurn(sessionId: string, turnId: string, attempt
   });
 }
 
-export async function fetchSession(sessionId: string): Promise<{session_id: string; title?: string | null; created_at?: string | null; updated_at?: string | null; tasks?: {task_id: string; status: string; approval_statuses: string[]}[]; messages: SessionMessage[]}> {
-  return apiRequest(`/api/chat/sessions/${encodeURIComponent(sessionId)}`);
+export async function fetchSession(sessionId: string, signal?: AbortSignal): Promise<{session_id: string; title?: string | null; created_at?: string | null; updated_at?: string | null; tasks?: {task_id: string; status: string; approval_statuses: string[]}[]; messages: SessionMessage[]}> {
+  return apiRequest(`/api/chat/sessions/${encodeURIComponent(sessionId)}`, { signal, cache: 'no-store' });
 }
 
 export async function renameSession(sessionId: string, title: string): Promise<{ title: string }> {

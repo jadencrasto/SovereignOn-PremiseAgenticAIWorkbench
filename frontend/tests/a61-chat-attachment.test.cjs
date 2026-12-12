@@ -44,6 +44,21 @@ const question = tree => find(tree, n => n.type === 'textarea')
   .props.onChange({ target: { value: 'What color?', style: {}, scrollHeight: 1 } });
 const visiblePreview = tree => find(tree, n => n.type === 'pre' && n.props['aria-label'] === 'Text file preview');
 
+test('a blocked knowledge question stays in the composer until the user can send it', () => {
+  setup();
+  question(render());
+  const options = { canSubmitMessage: () => false };
+  const blocked = render(options);
+  const textarea = tree => find(tree, node => node.type === 'textarea');
+  assert.equal(send(blocked).props.disabled, true);
+  textarea(blocked).props.onKeyDown({ key: 'Enter', preventDefault() {} });
+  assert.deepEqual(sent, []);
+  assert.equal(textarea(render(options)).props.value, 'What color?');
+  send(render({ canSubmitMessage: () => true })).props.onClick();
+  assert.deepEqual(sent, [['What color?', undefined]]);
+  assert.equal(textarea(render()).props.value, '');
+});
+
 test('local composer previews supported images within its 2 MiB limit', () => {
   setup();
   const props = {textOnly: true, localImage: true};

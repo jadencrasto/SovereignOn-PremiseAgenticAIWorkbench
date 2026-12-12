@@ -5,6 +5,7 @@
  * Visual Explanations (Mermaid, Callouts, Tables), and Resumable Workflows.
  */
 
+import { sessionFetch } from '../../api/client';
 import React, { useState, useRef, useCallback, useEffect } from 'react';
 import type { ChatMessage, ImageAttachment, LocalWorkflowPreview, SourceReference, StreamChunkPayload, StreamErrorInfo, ToolEvent } from '../../types';
 import { MessageList } from './MessageList';
@@ -21,11 +22,12 @@ import {
 import { useAuth } from '../../context/AuthContext';
 import { capabilityFor, chatDisabled, describeCapability, permitsCapability, modelInInventory } from '../../api/capabilities';
 import { approveTaskStep, rejectTaskStep } from '../../api/tasks';
+import { workflowRequestMessage } from '../../api/workflows';
 import {
   ChatHistorySidebar, loadSession,
   type ChatSession,
 } from './ChatHistorySidebar';
-import { draftRefinementIntent, isLocalDraftRequest, latestLocalUser, needsWorkflowPreview, reconcileLocalSubmission, retryLocalSubmission, type LocalSubmission } from './localTurns';
+import { draftEvidenceOptions, draftRefinementIntent, isLocalDraftRequest, latestLocalUser, MAX_DRAFT_EVIDENCE_TURNS, needsWorkflowPreview, reconcileLocalSubmission, retryLocalSubmission, type LocalSubmission } from './localTurns';
 import {
   Clock,
   Plus,
@@ -84,6 +86,9 @@ function fileTurnError(message: string, info?: StreamErrorInfo): string {
   return 'We could not answer the file question. Reattach the file to try again.';
 }
 
+const draftEvidenceRejected = (failure: { status?: number; code?: string } | undefined) =>
+  failure?.status === 409 && failure.code === 'LOCAL_DRAFT_EVIDENCE';
+
 function fileAttachmentMime(filename: string) {
   const name = filename.toLowerCase();
   return name.endsWith('.json') ? 'application/json' : name.endsWith('.csv') ? 'text/csv' : 'text/plain';
@@ -132,13 +137,14 @@ export const ChatView: React.FC = () => {
   const [draftTarget, setDraftTarget] = useState<LocalSubmission['draft_target']>();
   const [draftsRefresh, setDraftsRefresh] = useState(0);
   const [workflowReview, setWorkflowReview] = useState<{
-    command: LocalSubmission; preview?: LocalWorkflowPreview; stale?: boolean; error?: string;
+    command: LocalSubmission; preview?: LocalWorkflowPreview; stale?: boolean; evidenceRejected?: boolean; error?: string;
   }>();
   const [clarificationUpload, setClarificationUpload] = useState<{ file: File; error?: string }>();
   const clarificationTransfer = useRef<AbortController | null>(null);
   const pendingLocal = useRef<LocalSubmission | null>(null);
   const sendingLocal = useRef<LocalSubmission | null>(null);
   const historyRequest = useRef(0);
+  const sourceRevision = useRef(0);
   const attachmentUrls = useRef<Set<string>>(new Set());
   const releaseAttachmentUrls = useCallback(() => {
     for (const url of attachmentUrls.current) URL.revokeObjectURL(url);
@@ -147,13 +153,41 @@ export const ChatView: React.FC = () => {
   useEffect(() => releaseAttachmentUrls, [releaseAttachmentUrls]);
   const { user, refreshUser } = useAuth();
   const selectionKey = `sovereign-active-conversation:${user?.id || ''}`;
-  const { selectedModel, selectedVisionModel, addToast, capabilities, runProfile, isCheckingHealth, refreshCapabilities } = useWorkbench();
+  const { selectedModel, selectedVisionModel, addToast, capabilities, runProfile, historyRetention, isCheckingHealth } = useWorkbench();
   const local = (runProfile ?? capabilities?.run_profile) === 'local_dev';
+  const evidenceOptions = local ? draftEvidenceOptions(messages) : [];
+  const evidenceByReply = new Map(evidenceOptions.map(option => [option.messageId, option.id]));
+  const availableEvidence = new Set(evidenceByReply.values());
+  const draftEvidenceUnavailable = draftEvidence.some(id => !availableEvidence.has(id));
+  const previewEvidenceUnavailable = workflowReview?.command.draft_turn_ids?.some(id => !availableEvidence.has(id));
+  const draftPanelVersion = selectionVersion.current;
+  const openDraftEvidence = () => {
+    if (selectionVersion.current !== draftPanelVersion) return;
+    const panel = document.getElementById('local-draft-panel') as HTMLDetailsElement | null;
+    if (panel) { panel.open = true; panel.querySelector('summary')?.focus(); }
+  };
   const [knowledgeActive, setKnowledgeActive] = useState(false);
   const [knowledgeSelection, setKnowledgeSelection] = useState<string[] | null>(null);
+  const [usableKnowledgeSources, setUsableKnowledgeSources] = useState<string[]>();
   const knowledgeAvailable = capabilities?.local_knowledge?.available === true;
   const savedImages = localImages?.session === activeSessionId ? localImages?.files ?? [] : [];
   const reusedImageId = selectedImage?.session === activeSessionId ? selectedImage?.id : undefined;
+  const knowledgeProblem = !knowledgeAvailable ? 'Local knowledge is unavailable. Use general chat or check availability again.'
+    : !usableKnowledgeSources ? 'Check the source list in Local knowledge before sending.'
+      : usableKnowledgeSources.length === 0 ? 'No usable local sources. Register a file in Local knowledge or use general chat.'
+        : knowledgeSelection?.length === 0 ? 'Choose at least one registered local source.'
+          : knowledgeSelection?.some(id => !usableKnowledgeSources.includes(id))
+            ? 'A selected source is unavailable. Review your selection in Local knowledge.' : undefined;
+  const getTurnContext = useCallback((text: string, image?: File) => {
+    const isDraft = local && isLocalDraftRequest(text);
+    const refinement = local && !isDraft ? draftRefinementIntent(text) || (draftTarget ? 'edit' : undefined) : undefined;
+    const useDraftHistory = isDraft && draftEvidence.length > 0 && !image && !reusedImageId &&
+      /^\s*(?:please\s+)?(?:create|draft|prepare|make|generate|write|build)\b/i.test(text);
+    const visualQuestion = !refinement && Boolean(image || reusedImageId);
+    const knowledgeForTurn = knowledgeActive && !useDraftHistory && (!visualQuestion || isDraft) &&
+      (!refinement || refinement === 'sources');
+    return { isDraft, refinement, useDraftHistory, visualQuestion, knowledgeForTurn };
+  }, [local, draftTarget, draftEvidence.length, reusedImageId, knowledgeActive]);
   const lastLocalUser = local ? latestLocalUser(messages) : undefined;
   const localRunning = lastLocalUser?.localTurn?.state === 'running';
   const clarification = lastLocalUser?.localTurn?.clarification;
@@ -212,7 +246,8 @@ export const ChatView: React.FC = () => {
     void refreshUser();
   }, [clearConversation, addToast, refreshUser]);
 
-  const refreshLocalHistory = useCallback(async (id: string, version = selectionVersion.current) => {
+  const refreshLocalHistory = useCallback(async (id: string, version = selectionVersion.current,
+    expected?: Pick<LocalSubmission, 'turn_id' | 'attempt'>) => {
     const request = ++historyRequest.current;
     const isCurrent = () => selectionVersion.current === version && historyRequest.current === request;
     try {
@@ -221,7 +256,14 @@ export const ChatView: React.FC = () => {
       pendingLocal.current = reconcileLocalSubmission(session.messages, pendingLocal.current);
       setMessages(session.messages);
       setSessionTitle(session.title);
-      setLocalNotice(pendingLocal.current ? 'The server has not confirmed this submission. You can resend the same attempt.' : '');
+      const saved = expected && session.messages.find(message =>
+        message.role === 'user' && !message.withheld && message.id === expected.turn_id)?.localTurn;
+      if (expected && saved && saved.attempt > expected.attempt) {
+        addToast('info', 'History shows a newer attempt. The earlier attempt’s final outcome is unconfirmed.');
+      }
+      setLocalNotice(pendingLocal.current ? 'The server has not confirmed this submission. The final outcome is unknown.'
+        : expected && (!saved || saved.attempt < expected.attempt)
+          ? 'Saved recovery information for this attempt is unavailable. Its final outcome is unknown.' : '');
       return session;
     } catch (error) {
       if (!isCurrent()) return;
@@ -233,9 +275,11 @@ export const ChatView: React.FC = () => {
         updateSessionCount();
         addToast('info', 'This conversation is no longer available.');
       } else {
-        setLocalNotice('Conversation history is unavailable. Refresh it when the connection returns.');
+        setLocalNotice(expected
+          ? 'Conversation history is unavailable. The final outcome of this attempt is unconfirmed. Refresh when the connection returns.'
+          : 'Conversation history is unavailable. Refresh it when the connection returns.');
         // A preview from a broken stream cannot be treated as a final message.
-        setMessages(previous => previous.filter(message => !message.isStreaming));
+        setMessages(previous => previous.filter(message => !message.isStreaming && !message.localPreview));
       }
     }
   }, [addToast, clearConversation, handleSessionExpired, updateSessionCount]);
@@ -271,20 +315,26 @@ export const ChatView: React.FC = () => {
         setClarificationUpload(undefined);
       } else {
         setClarificationUpload({ file, error: controller.signal.aborted ? 'Upload cancelled.'
-          : error instanceof Error ? error.message : 'The file could not be uploaded.' });
+          : workflowRequestMessage(error, 'The file could not be uploaded.') });
       }
     } finally {
       if (current()) clarificationTransfer.current = null;
     }
   };
 
-  const refreshAfterSourceChange = useCallback(() => {
+  const invalidateLocalEvidence = useCallback(() => {
+    sourceRevision.current++;
+    historyRequest.current++;
     setDraftsRefresh(previous => previous + 1);
     setMessages(previous => previous.map(message => message.localKnowledge ? {
       ...message, content: '', withheld: true, localKnowledge: { state: 'unavailable', citations: [] },
     } : message));
+  }, []);
+
+  const refreshAfterSourceChange = useCallback(() => {
+    invalidateLocalEvidence();
     if (activeSessionId && !abortControllerRef.current) void refreshLocalHistory(activeSessionId);
-  }, [activeSessionId, refreshLocalHistory]);
+  }, [activeSessionId, invalidateLocalEvidence, refreshLocalHistory]);
 
   const runLocalSubmission = useCallback(async (command: LocalSubmission,
     reply?: { revision: number; selection: string[]; usesImage: boolean }, reviewed?: LocalWorkflowPreview) => {
@@ -292,6 +342,7 @@ export const ChatView: React.FC = () => {
     const version = selectionVersion.current;
     const controller = new AbortController();
     const previewId = `preview-${command.turn_id}`;
+    let evidenceRejected = false;
     const current = () => version === selectionVersion.current && abortControllerRef.current === controller;
     historyRequest.current++;
     abortControllerRef.current = controller;
@@ -308,15 +359,23 @@ export const ChatView: React.FC = () => {
       { id: previewId, role: 'assistant', content: '', timestamp: '', model_used: command.model,
         isStreaming: true, localPreview: true },
     ]);
+    const recordStage = (stage: NonNullable<ChatMessage['localActivity']>[number]) => {
+      setMessages(previous => previous.map(message => {
+        if (message.id !== previewId) return message;
+        const activity = message.localActivity ?? [];
+        const recorded = activity.some(item => item.stage === stage.stage && item.tool === stage.tool);
+        return { ...message, localActivity: recorded ? activity : [...activity, stage],
+          ...(stage.stage === 'accepted' ? {} : { localAgentStatus: stage.stage, localSelectedTool: stage.tool }) };
+      }));
+    };
     try {
       const callbacks = guardChatCallbacks({
-        onAccepted: () => setLocalAccepted(true),
+        onAccepted: () => { setLocalAccepted(true); recordStage({ stage: 'accepted' }); },
         onAgentStatus: (status: string, tool?: string) => {
           if (status !== 'planning' && status !== 'tool_selected' && status !== 'analyzing_image' && status !== 'awaiting_model' &&
               status !== 'drafting' && status !== 'retrieving_evidence' && status !== 'comparing_evidence') return;
           const localSelectedTool = tool === 'calculator' || tool === 'unit_conversion' ? tool : undefined;
-          setMessages(previous => previous.map(message =>
-            message.id === previewId ? { ...message, localAgentStatus: status, localSelectedTool } : message));
+          recordStage({ stage: status, tool: localSelectedTool });
         },
         onToolEvent: (event: ToolEvent) => setMessages(previous => previous.map(message =>
           message.id === previewId ? { ...message, toolEvents: [...(message.toolEvents ?? []), event] } : message)),
@@ -326,6 +385,13 @@ export const ChatView: React.FC = () => {
         onDone: () => {},
         onError: (message: string, info?: StreamErrorInfo) => {
           if (info?.status === 401) handleSessionExpired();
+          if (draftEvidenceRejected(info)) {
+            evidenceRejected = true;
+            pendingLocal.current = null;
+            invalidateLocalEvidence();
+            setWorkflowReview({ command, evidenceRejected: true });
+            return;
+          }
           if (info?.status && (reply || ['LOCAL_KNOWLEDGE_SOURCE_UNAVAILABLE', 'LOCAL_KNOWLEDGE_CHANGED',
             'LOCAL_KNOWLEDGE_QUESTION', 'LOCAL_IMAGE_UNAVAILABLE', 'LOCAL_VISION_BUSY',
             'LOCAL_IMAGE_REQUIRED', 'LOCAL_IMAGE_AMBIGUOUS', 'LOCAL_IMAGE_REQUEST_INVALID',
@@ -346,22 +412,27 @@ export const ChatView: React.FC = () => {
       // Network errors are reconciled by the same read-only history request.
     } finally {
       if (current()) {
+        setMessages(previous => previous.map(message => message.id === previewId
+          ? { ...message, content: '', isStreaming: false, checkingLocalOutcome: true } : message));
         setLocalNotice('Checking server-owned conversation history…');
-        await refreshLocalHistory(command.session_id, version);
+        const beforeRead = sourceRevision.current;
+        await refreshLocalHistory(command.session_id, version, evidenceRejected ? undefined : command);
         if (current()) {
           abortControllerRef.current = null;
           sendingLocal.current = null;
           setLocalAccepted(false);
           setIsStreaming(false);
           updateSessionCount();
+          if (sourceRevision.current !== beforeRead) void refreshLocalHistory(command.session_id, version);
         }
       }
     }
-  }, [addToast, handleSessionExpired, refreshLocalHistory, updateSessionCount]);
+  }, [addToast, handleSessionExpired, invalidateLocalEvidence, refreshLocalHistory, updateSessionCount]);
 
   const reviewLocalWorkflow = useCallback(async (command: LocalSubmission) => {
     if (abortControllerRef.current) return;
     const version = selectionVersion.current;
+    const evidenceVersion = sourceRevision.current;
     const controller = new AbortController();
     abortControllerRef.current = controller;
     setWorkflowReview({ command });
@@ -371,16 +442,24 @@ export const ChatView: React.FC = () => {
       if (selectionVersion.current === version && !controller.signal.aborted) setWorkflowReview({ command, preview });
     } catch (error) {
       if (selectionVersion.current === version && !controller.signal.aborted) {
-        if ((error as {status?: number})?.status === 401) handleSessionExpired();
-        else setWorkflowReview({ command, error: error instanceof Error ? error.message : 'The task preview could not be loaded.' });
+        const failure = error as { status?: number; code?: string } | undefined;
+        if (failure?.status === 401) handleSessionExpired();
+        else if (draftEvidenceRejected(failure)) {
+          invalidateLocalEvidence();
+          setWorkflowReview({ command, evidenceRejected: true });
+        }
+        else setWorkflowReview({ command, error: workflowRequestMessage(error, 'The task preview could not be loaded.') });
       }
     } finally {
       if (abortControllerRef.current === controller) {
         abortControllerRef.current = null;
         setIsStreaming(false);
+        if (selectionVersion.current === version && sourceRevision.current !== evidenceVersion) {
+          void refreshLocalHistory(command.session_id, version);
+        }
       }
     }
-  }, [addToast, handleSessionExpired]);
+  }, [handleSessionExpired, invalidateLocalEvidence, refreshLocalHistory]);
 
   useEffect(() => {
     updateSessionCount();
@@ -396,12 +475,14 @@ export const ChatView: React.FC = () => {
     const saved = sessionStorage.getItem(selectionKey);
     if (!saved || !user?.id) return;
     const version = selectionVersion.current;
+    const sourceVersion = sourceRevision.current;
     restorePending.current = true;
     setRestoring(true);
     void loadSession(saved).then(session => {
       if (selectionVersion.current !== version) return;
       setActiveSessionId(session.id);
       setSessionTitle(session.title);
+      if (sourceVersion !== sourceRevision.current) return refreshLocalHistory(session.id, version);
       setMessages(session.messages);
     }).catch((error) => {
       if (selectionVersion.current !== version) return;
@@ -436,23 +517,17 @@ export const ChatView: React.FC = () => {
     async (text: string, image?: File, textFile?: File, lineRange?: TextFileLineRange, batch?: TextFileBatch) => {
       if (!text.trim() || isStreaming || abortControllerRef.current || restoring || creating.current ||
           (local && (localRunning || clarification || workflowReview || localNotice || pendingLocal.current || localStopping))) return;
-      const isDraft = local && isLocalDraftRequest(text);
-      const refinement = local && !isDraft ? draftRefinementIntent(text) || (draftTarget ? 'edit' : undefined) : undefined;
+      const { isDraft, refinement, useDraftHistory, visualQuestion, knowledgeForTurn } = getTurnContext(text, image);
+      if (draftEvidenceUnavailable && (useDraftHistory || refinement === 'evidence')) {
+        addToast('info', 'Review unavailable evidence in Drafts before sending.');
+        return;
+      }
       if (refinement && image) {
         addToast('info', 'Analyze the image in chat first. Then select its completed observations in Drafts.');
         return;
       }
-      const useDraftHistory = isDraft && draftEvidence.length > 0 && !image && !reusedImageId &&
-        /^\s*(?:please\s+)?(?:create|draft|prepare|make|generate|write|build)\b/i.test(text);
-      const visualQuestion = !refinement && Boolean(image || reusedImageId);
-      const knowledgeForTurn = knowledgeActive && !useDraftHistory && (!visualQuestion || isDraft) &&
-        (!refinement || refinement === 'sources');
-      if (local && knowledgeForTurn && !knowledgeAvailable) {
-        addToast('info', 'Local knowledge is unavailable. Switch to general chat or wait for it to reconnect.');
-        return;
-      }
-      if (local && knowledgeForTurn && knowledgeSelection?.length === 0) {
-        addToast('info', 'Choose at least one registered local source.');
+      if (local && knowledgeForTurn && knowledgeProblem) {
+        addToast('info', knowledgeProblem);
         return;
       }
       if (textFile && capabilities?.text_file_understanding !== true) {
@@ -757,7 +832,6 @@ export const ChatView: React.FC = () => {
                       status: 'pending',
                       created_at: new Date().toISOString(),
                       expires_at: approvalData.expires_at || '',
-                      ...((approvalData.arguments && { arguments: approvalData.arguments }) as any),
                     },
                   }
                 : msg
@@ -765,7 +839,7 @@ export const ChatView: React.FC = () => {
             persistSession(next, currentTitle);
             return next;
           });
-          addToast('info', `Human approval required for tool: ${approvalData.tool_name}`);
+          addToast('info', 'A workflow step requires approval.');
         },
         onApprovalResolved: (_status: string) => {
           setMessages((prev) =>
@@ -838,11 +912,13 @@ export const ChatView: React.FC = () => {
             return;
           }
           const publicError = textFile || info?.code === 'TEXT_FILE_REATTACH_REQUIRED'
-            ? fileTurnError(errorText, info) : errorText;
+            ? fileTurnError(errorText, info)
+            : info?.code === 'STREAM_CONNECTION_LOST' ? 'Response interrupted before completion.' : errorText;
           setMessages((prev) => {
             const next = prev.map((msg) =>
               msg.id === assistantId
                 ? { ...msg, errorMessage: publicError, error: true, isStreaming: false,
+                    ...(info?.code === 'STREAM_CONNECTION_LOST' ? { clientInterrupted: true } : {}),
                     ...(info?.code === 'TEXT_SOURCE_UNVERIFIED' ? { plan: undefined } : {}),
                     ...(msg.plan?.steps.some(step => step.status === 'failed') && textFile
                       ? { workflowStatus: 'failed' as const }
@@ -900,7 +976,7 @@ export const ChatView: React.FC = () => {
         if (abortControllerRef.current === controller) abortControllerRef.current = null;
       }
     },
-    [activeSessionId, selectedModel, selectedVisionModel, capabilities, isStreaming, addToast, sessionTitle, messages, persistSession, updateSessionCount, approvalsAllowed, chatStatus, imageStatus, restoring, clearConversation, handleSessionExpired, local, localRunning, clarification, workflowReview, localNotice, localStopping, runLocalSubmission, reviewLocalWorkflow, knowledgeAvailable, knowledgeActive, knowledgeSelection, reusedImageId, draftEvidence, draftTarget]
+    [activeSessionId, selectedModel, selectedVisionModel, capabilities, isStreaming, addToast, sessionTitle, messages, persistSession, updateSessionCount, approvalsAllowed, chatStatus, imageStatus, restoring, clearConversation, handleSessionExpired, local, localRunning, clarification, workflowReview, localNotice, localStopping, runLocalSubmission, reviewLocalWorkflow, knowledgeProblem, getTurnContext, knowledgeSelection, reusedImageId, draftEvidence, draftEvidenceUnavailable, draftTarget]
   );
 
   /**
@@ -1117,6 +1193,8 @@ export const ChatView: React.FC = () => {
         sendingLocal.current = null;
         setLocalAccepted(false);
         setIsStreaming(false);
+        setMessages(previous => previous.map(message => message.id === `preview-${attempt.turn_id}` && message.localPreview
+          ? { ...message, content: '', isStreaming: false, checkingLocalOutcome: true } : message));
       }
     } catch (error) {
       if (version !== selectionVersion.current) return;
@@ -1127,7 +1205,7 @@ export const ChatView: React.FC = () => {
       addToast('error', 'The server did not confirm cancellation.');
     } finally {
       if (version === selectionVersion.current) {
-        if (!abortControllerRef.current) await refreshLocalHistory(attempt.session_id, version);
+        if (!abortControllerRef.current) await refreshLocalHistory(attempt.session_id, version, attempt);
         if (version === selectionVersion.current) setLocalStopping(false);
       }
     }
@@ -1153,7 +1231,10 @@ export const ChatView: React.FC = () => {
       abortControllerRef.current = null;
       setIsStreaming(false);
       setMessages((prev) => {
-        const next = prev.map((msg) => (msg.isStreaming ? { ...msg, isStreaming: false, workflowStatus: 'interrupted' as const } : msg));
+        const next = prev.map((msg) => (msg.isStreaming ? {
+          ...msg, isStreaming: false, clientInterrupted: true,
+          workflowStatus: msg.workflowStatus === 'awaiting_approval' ? msg.workflowStatus : 'interrupted' as const,
+        } : msg));
         persistSession(next);
         return next;
       });
@@ -1201,7 +1282,7 @@ export const ChatView: React.FC = () => {
     setSessionTitle(session.title);
     setMessages(session.messages);
     setReviewedWorkflow(undefined);
-    addToast('info', `Resumed session: ${session.title}`);
+    addToast('info', `Opened conversation: ${session.title}`);
   };
 
   const [reviewedWorkflow, setReviewedWorkflow] = useState<{ session: string; turn: string; message: string; draftId?: string }>();
@@ -1231,7 +1312,7 @@ export const ChatView: React.FC = () => {
         const canSend = () => !lifetime.signal.aborted && selectionVersion.current === version;
         try {
           if (imageFile && !imageDisabled) {
-            const imgRes = await fetch(`/api/documents/view/images/${encodeURIComponent(imageFile)}`,
+            const imgRes = await sessionFetch(`/api/documents/view/images/${encodeURIComponent(imageFile)}`,
                                        { signal: lifetime.signal });
             if (imgRes.ok) {
               const blob = await imgRes.blob();
@@ -1288,9 +1369,9 @@ export const ChatView: React.FC = () => {
   }, [local, activeSessionId, isStreaming, localStopping, localRunning, refreshLocalHistory]);
 
   return (
-    <div className="flex-1 flex flex-col h-full min-h-0 overflow-hidden bg-white relative font-sans">
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-white font-sans">
       {/* 1. Main Workspace Top Header */}
-      <div className="h-13 border-b border-slate-200 px-5 flex items-center justify-between shrink-0 bg-white/95 backdrop-blur-md z-20 shadow-sm">
+      <div className="border-b border-slate-200 px-3 py-1.5 sm:px-4 flex flex-wrap items-center justify-between gap-1.5 shrink-0 bg-white/95 backdrop-blur-md z-20 shadow-sm">
         <div className="flex items-center gap-3">
           {/* History Toggle Button */}
           <button
@@ -1334,10 +1415,6 @@ export const ChatView: React.FC = () => {
 
         {/* Right Status */}
         <div className="flex items-center gap-3 text-xs">
-          {local && <button type="button" disabled={isCheckingHealth} onClick={() => void refreshCapabilities(true)}
-            className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-slate-700 disabled:opacity-50">
-            Check Ollama
-          </button>}
           <span className="text-xs text-slate-500 hidden md:inline">
             Model: <strong className="text-blue-600">{selectedModel}</strong>
           </span>
@@ -1345,19 +1422,23 @@ export const ChatView: React.FC = () => {
         </div>
       </div>
 
+      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
       {/* 2. Persistent Chat History Drawer */}
       {isHistoryOpen && <ChatHistorySidebar
         isOpen={isHistoryOpen}
         onClose={() => setIsHistoryOpen(false)}
         currentSessionId={activeSessionId}
+        sourceRevision={local ? sourceRevision : undefined}
         onSelectSession={handleSelectSession}
         onNewChat={handleStartNewChat}
         onDeleted={updateSessionCount}
         refreshKey={historyRevision}
         workflows={local ? {
           onOpen: async (item, action, signal, draftId) => {
+            const sourceVersion = sourceRevision.current;
             const session = await loadSession(item.session_id);
             if (signal.aborted) return;
+            if (sourceVersion !== sourceRevision.current) throw new Error('Local sources changed. Open the workflow again.');
             const latest = latestLocalUser(session.messages);
             const changed = latest?.id !== item.id || latest.localTurn?.attempt !== item.attempt ||
               (latest.localTurn?.plan_revision ?? null) !== item.plan_revision;
@@ -1390,12 +1471,27 @@ export const ChatView: React.FC = () => {
       {/* 3. Message List with Visual Explanations & Mermaid Renderers */}
       <MessageList
         messages={messages}
+        evidenceSessionId={local ? activeSessionId : undefined}
+        renderDraftEvidenceAction={local && activeSessionId ? messageId => {
+          const turnId = evidenceByReply.get(messageId);
+          if (!turnId) return null;
+          const selected = draftEvidence.includes(turnId);
+          const full = !selected && draftEvidence.length >= MAX_DRAFT_EVIDENCE_TURNS;
+          return <button type="button" className="mt-3 text-xs text-blue-800 underline focus-visible:outline"
+            onClick={() => {
+              if (selectionVersion.current !== draftPanelVersion) return;
+              setDraftEvidence(current => current.includes(turnId) || current.length >= MAX_DRAFT_EVIDENCE_TURNS
+                ? current : [...current, turnId]);
+              openDraftEvidence();
+            }}>{selected ? 'Review selected draft evidence' : full ? 'Review draft evidence limit' : 'Select answer for draft'}</button>;
+        } : undefined}
         focusMessageId={reviewedWorkflow?.session === activeSessionId ? reviewedWorkflow.message : undefined}
         onSelectPrompt={handleSendMessage}
         onApprove={approvalsAllowed ? handleApprove : undefined}
         onReject={approvalsAllowed ? handleReject : undefined}
       />
 
+      <div className="max-h-[45%] shrink-0 overflow-y-auto" aria-label="Conversation tools and status">
       {!approvalsAllowed && messages.some(message => message.pendingApproval?.status === 'pending') &&
         <p className="px-6 py-2 text-xs text-slate-700" role="status">
           {describeCapability(capabilityFor(capabilities, 'approval_resume', !isCheckingHealth))}
@@ -1416,9 +1512,15 @@ export const ChatView: React.FC = () => {
           )}
         </div>
       )}
-      {local && <LocalKnowledgePanel available={knowledgeAvailable} active={knowledgeActive}
+      {local && <LocalKnowledgePanel available={knowledgeAvailable} checking={isCheckingHealth} active={knowledgeActive}
+        comparisonModel={textDisabled ? undefined : selectedModel} comparisonContext={activeSessionId} investigationRetention={historyRetention}
         setActive={setKnowledgeActive} selection={knowledgeSelection} setSelection={setKnowledgeSelection}
-        onRevision={refreshAfterSourceChange} />}
+        onRevision={refreshAfterSourceChange} onInventory={setUsableKnowledgeSources} onAskSource={sourceId => {
+          if (!knowledgeAvailable || !usableKnowledgeSources?.includes(sourceId)) return;
+          setKnowledgeSelection([sourceId]);
+          setKnowledgeActive(true);
+          document.getElementById('chat-input-textarea')?.focus();
+        }} />}
       {local && workflowReview?.command.session_id === activeSessionId && (
         <section aria-label="Task preview" className="mx-5 my-2 max-h-[35vh] shrink-0 space-y-2 overflow-auto rounded border border-slate-200 px-3 py-2 text-sm">
           <h2 className="font-medium">Review task</h2>
@@ -1433,13 +1535,22 @@ export const ChatView: React.FC = () => {
           {workflowReview.stale && <p role="status">The reviewed inputs changed.</p>}
           {workflowReview.error && <p role="alert">{workflowReview.error}</p>}
           <div className="flex flex-wrap gap-3">
-            <button type="button" className="font-medium underline" disabled={isStreaming}
+            {workflowReview.evidenceRejected ? <>
+              <p role="status">The server could not verify current evidence for this draft. Review the saved answers and choose current evidence.</p>
+              <button type="button" className="underline" disabled={isStreaming} onClick={() => {
+                setWorkflowReview(undefined);
+                openDraftEvidence();
+              }}>Review evidence in Drafts</button>
+            </> : <>
+            {previewEvidenceUnavailable && <p role="status">Selected evidence is unavailable. Dismiss this preview and review the selection in Drafts.</p>}
+            <button type="button" className="font-medium underline" disabled={isStreaming || previewEvidenceUnavailable}
               onClick={() => workflowReview.stale || !workflowReview.preview ? void reviewLocalWorkflow(workflowReview.command)
                 : void runLocalSubmission({ ...workflowReview.command, workflow_preview: workflowReview.preview.token },
                   undefined, workflowReview.preview)}>
               {workflowReview.stale ? 'Review updated inputs' : !workflowReview.preview ? 'Retry preview'
                 : workflowReview.preview.question ? 'Continue to clarification' : 'Start workflow'}
             </button>
+            </>}
             <button type="button" className="underline" disabled={isStreaming} onClick={() => setWorkflowReview(undefined)}>Dismiss preview</button>
           </div>
         </section>
@@ -1461,7 +1572,7 @@ export const ChatView: React.FC = () => {
           }, { revision: clarification.revision, selection, usesImage: clarification.uses_image });
         }}
       />}
-      {local && activeSessionId && <LocalDraftPanel key={activeSessionId} sessionId={activeSessionId}
+      {local && activeSessionId && <LocalDraftPanel key={activeSessionId} sessionId={activeSessionId} retention={historyRetention}
         messages={messages} refreshKey={`${historyRevision}:${draftsRefresh}:${lastLocalUser?.id}:${lastLocalUser?.localTurn?.state}`}
         selected={draftEvidence} onSelection={setDraftEvidence}
         draftTarget={draftTarget} onDraftTarget={setDraftTarget}
@@ -1506,10 +1617,36 @@ export const ChatView: React.FC = () => {
           </>}
         </div>
       )}
+      </div>
+      </div>
+
       {/* 4. Input Composer */}
+      {local && <div className="flex shrink-0 flex-wrap items-baseline gap-x-3 gap-y-1 border-t border-slate-200 px-5 py-1 text-xs text-slate-700">
+        <span>{knowledgeActive ? knowledgeSelection === null ? 'Local knowledge · All registered sources'
+          : `Local knowledge · ${knowledgeSelection.length} selected ${knowledgeSelection.length === 1 ? 'source' : 'sources'}`
+          : 'General chat'}</span>
+        <button type="button" className="text-blue-800 underline focus-visible:outline" onClick={() => {
+          const panel = document.getElementById('local-knowledge-panel') as HTMLDetailsElement | null;
+          if (panel) { panel.open = true; panel.querySelector('summary')?.focus(); }
+        }}>Open Local knowledge</button>
+        {knowledgeActive && <button type="button" className="underline focus-visible:outline" onClick={() => {
+          setKnowledgeActive(false);
+          document.getElementById('chat-input-textarea')?.focus();
+        }}>Use general chat</button>}
+        {knowledgeActive && knowledgeProblem && <span role="status">{knowledgeProblem}</span>}
+        {draftEvidenceUnavailable && <span role="status">
+          Selected draft evidence is unavailable.{' '}
+          <button type="button" className="underline focus-visible:outline" onClick={openDraftEvidence}>Review in Drafts</button>
+        </span>}
+      </div>}
       <ChatInput
         key={activeSessionId ? activeSessionId + ':' + draftRevision : 'new-draft-' + draftRevision}
         onSendMessage={handleSendMessage}
+        canSubmitMessage={local && (knowledgeProblem || draftEvidenceUnavailable) ? (text, image) => {
+          const context = getTurnContext(text, image);
+          return !(knowledgeProblem && context.knowledgeForTurn) &&
+            !(draftEvidenceUnavailable && (context.useDraftHistory || context.refinement === 'evidence'));
+        } : undefined}
         sendBlocked={(!local && textDisabled) || restoring || (local && Boolean(workflowReview || clarification || localNotice || localStopping || (reusedImageId && imageDisabled)))}
         imageBlocked={imageDisabled || restoring}
         textOnly={local}

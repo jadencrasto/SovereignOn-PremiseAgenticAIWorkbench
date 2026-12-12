@@ -107,6 +107,21 @@ def test_local_profile_rejects_conflicting_configuration(overrides, error):
         validate_profile(local_settings(**overrides))
 
 
+@pytest.mark.parametrize("field", ["model_stream_idle_timeout_seconds", "model_stream_max_duration_seconds"])
+@pytest.mark.parametrize("value", [1, 300])
+def test_local_profile_accepts_stream_timeout_boundaries(field, value):
+    validate_profile(local_settings(**{field: value}))
+
+
+@pytest.mark.parametrize("field", ["model_stream_idle_timeout_seconds", "model_stream_max_duration_seconds"])
+@pytest.mark.parametrize("value", [0, 301, -1, 1.5, 1.0, "120", None, True, False])
+def test_local_profile_defensively_rejects_invalid_stream_timeouts(field, value):
+    # model_copy bypasses Pydantic validation, exercising the profile's own checks.
+    cfg = local_settings().model_copy(update={field: value})
+    with pytest.raises(ValueError, match=f"{field} to be an integer between 1 and 300 seconds"):
+        validate_profile(cfg)
+
+
 def test_isolated_startup_authentication_and_protected_routes(monkeypatch, tmp_path, frontend_dist, capsys):
     from backend import main
 
