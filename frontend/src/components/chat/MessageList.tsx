@@ -7,13 +7,17 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { ChatMessage } from '../../types';
 import { MessageItem } from './MessageItem';
-import { EvidenceInspection, evidenceKey } from './EvidenceInspection';
+import { EvidenceInspection, evidenceKey, type CitationCue } from './EvidenceInspection';
 import { ArrowUpRight } from 'lucide-react';
 
 interface MessageListProps {
   messages: ChatMessage[];
   evidenceSessionId?: string;
+  evidenceOwner?: string;
+  citationAvailable?: (citation: CitationCue['citation']) => boolean;
+  onCitationHandoff?: (cue: CitationCue) => void;
   focusMessageId?: string;
+  onBackToActivity?: () => void;
   renderDraftEvidenceAction?: (messageId: string) => React.ReactNode;
   onSelectPrompt?: (prompt: string) => void;
   onRetry?: (content: string) => void;
@@ -24,7 +28,11 @@ interface MessageListProps {
 export const MessageList: React.FC<MessageListProps> = ({
   messages,
   evidenceSessionId,
+  evidenceOwner,
+  citationAvailable,
+  onCitationHandoff,
   focusMessageId,
+  onBackToActivity,
   renderDraftEvidenceAction,
   onSelectPrompt,
   onRetry,
@@ -175,18 +183,26 @@ export const MessageList: React.FC<MessageListProps> = ({
           key={message.id}
           message={message}
           draftEvidenceAction={renderDraftEvidenceAction?.(message.id)}
+          onBackToActivity={onBackToActivity}
           renderEvidence={evidenceSessionId ? (citation, location, renderDetails) => {
             const citationKey = evidenceKey(citation);
             if (!citationKey) return <p className="mt-2 text-slate-600">Focused inspection requires an exact source revision and a supported locator.</p>;
             const isSelected = activeEvidence?.messageId === message.id && activeEvidence.citationKey === citationKey;
+            const ownerTurn = isSelected && evidenceOwner && onCitationHandoff && citationAvailable?.(citation) &&
+              !message.localPreview && !message.isStreaming &&
+              messages.find(item => item.role === 'user' && !item.withheld && item.localTurn?.state === 'completed' &&
+                !item.localTurn.knowledge_scope_stale && item.localTurn.assistant_id === message.id);
             return <>
-              <button type="button" className="mt-2 text-blue-800 underline focus-visible:outline"
+              <button type="button" data-evidence-inspect className="mt-2 text-blue-800 underline focus-visible:outline"
                 aria-expanded={isSelected}
                 onClick={() => setSelection({ sessionId: evidenceSessionId, messageId: message.id, number: citation.number, citationKey })}>
                 Inspect evidence <span className="sr-only">for citation {citation.number}</span>
               </button>
               {isSelected && <EvidenceInspection key={citationKey} sessionId={evidenceSessionId} messageId={message.id}
-                citation={citation} citationKey={citationKey} location={location} renderDetails={renderDetails} onClose={() => {
+                citation={citation} citationKey={citationKey} location={location} renderDetails={renderDetails}
+                origin={ownerTurn && ownerTurn.localTurn && evidenceOwner
+                  ? { owner: evidenceOwner, turnId: ownerTurn.id, attempt: ownerTurn.localTurn.attempt } : undefined}
+                onHandoff={onCitationHandoff} onClose={() => {
                   setSelection(undefined);
                   document.getElementById(`evidence-${message.id}-${citation.number}`)?.querySelector('button')?.focus();
                 }} />}

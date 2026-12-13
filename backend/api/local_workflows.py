@@ -10,7 +10,10 @@ from pydantic import BaseModel, ConfigDict
 
 from backend.agent.memory import LOCAL_PLAN_LIMIT, LOCAL_WORKFLOW_NONRETRYABLE
 from backend.agent.workflow_intake import WorkflowIntake
-from backend.api.local_chat import _require_local_viewer
+from backend.agent.workflow_templates import (
+    PreviewError, TemplateConfiguration, TemplatePreparation, catalog_projection, preview_configuration,
+)
+from backend.api.local_chat import _require_local_viewer, prepare_template
 from backend.auth.dependencies import get_current_user
 from backend.multimodal.local_images import LocalImageRef
 from backend.rag.local_knowledge import KnowledgeConflict, KnowledgeScope, KnowledgeSourceIds
@@ -30,10 +33,30 @@ def _response(data):
     return JSONResponse(data, headers={'Cache-Control': 'no-store'})
 
 
+@router.get('/workflow-templates')
+async def read_workflow_templates(request: Request, user=Depends(get_current_user)):
+    state = _require_local_viewer(request, user)
+    return _response({'templates': catalog_projection(state.local_knowledge is not None)})
+
+
+@router.post('/workflow-templates/preview')
+async def preview_workflow_template(body: TemplateConfiguration, request: Request, user=Depends(get_current_user)):
+    state = _require_local_viewer(request, user)
+    try:
+        return _response(preview_configuration(body, state.local_knowledge, user.id))
+    except PreviewError as exc:
+        raise HTTPException(exc.status, exc.detail) from None
+
+
 def _summary(row):
-    session, turn, title, objective, state, created, updated = row
+    session, turn, title, objective, state, created, updated = row[:7]
     return {'session_id': session, 'id': turn, 'conversation_title': title or 'Conversation',
             'objective': objective, 'state': state, 'created_at': created, 'updated_at': updated}
+
+
+@router.post('/workflow-templates/prepare')
+async def prepare_workflow_template(body: TemplatePreparation, request: Request, user=Depends(get_current_user)):
+    return await prepare_template(request, user, body)
 
 
 @router.get('/workflows')
@@ -59,7 +82,15 @@ async def list_workflows(request: Request, status: Status = '', q: str = Query('
     items = []
     for row in rows[:limit]:
         key = row[:2]
-        items.append({**_summary(row), 'has_draft': key in drafts and row[4] == 'completed',
+        template = {}
+        if row[7]:
+            memory = state.engine._memory
+            try:
+                record = memory.read_local_turn(row[0], memory.stream_identity(row[0]), row[1])
+                template = _template_summary(record)
+            except (KeyError, PermissionError, ValueError):
+                continue
+        items.append({**_summary(row), **template, 'has_draft': key in drafts and row[4] == 'completed',
                       'export_recorded': key in artifacts and row[4] == 'completed'})
     return _response({'workflows': items, 'next_offset': offset + limit
                       if len(rows) > limit and offset + limit <= 1000 else None})
@@ -145,6 +176,13 @@ def _can_reuse(intake, draft, scope, sources, image):
                 and (scope is None or any(source['reusable'] for source in sources)))
 
 
+def _template_summary(record):
+    if 'template' not in record:
+        return {}
+    history = record['template']['history']
+    return {'template': {'id': history['id'], 'version': history['version']}}
+
+
 @router.get('/sessions/{session_id}/workflows/{turn_id}')
 async def read_workflow(session_id: str, turn_id: UUID, request: Request, user=Depends(get_current_user)):
     state, identity, info, record, steps, latest = _read(request, user, session_id, turn_id)
@@ -172,15 +210,15 @@ async def read_workflow(session_id: str, turn_id: UUID, request: Request, user=D
                         and target.change.plan_digest == plan.digest()))
     error = record.get('error_code')
     return _response({
-        **_summary(info), 'attempt': record['attempt'], 'plan_revision': intake.revision if intake else None,
+        **_summary(info), **_template_summary(record), 'attempt': record['attempt'], 'plan_revision': intake.revision if intake else None,
         'steps': steps, 'last_error': error, 'sources': sources,
         'image': {'label': image.filename, 'current': image_current} if image else None,
         'dependencies_current': current, 'drafts': related,
         'clarification': intake.clarification() if record['state'] == 'waiting_clarification' else None,
         'can_resume': latest and current and record['state'] == 'waiting_clarification',
-        'can_retry': (retry_state and current
+        'can_retry': ('template' not in record and retry_state and current
                       and record['attempt'] < LOCAL_PLAN_LIMIT and error not in LOCAL_WORKFLOW_NONRETRYABLE),
-        'can_reuse': _can_reuse(intake, draft, scope, sources, image),
+        'can_reuse': 'template' not in record and _can_reuse(intake, draft, scope, sources, image),
     })
 
 
@@ -188,6 +226,8 @@ async def read_workflow(session_id: str, turn_id: UUID, request: Request, user=D
 async def prepare_workflow_reuse(session_id: str, turn_id: UUID, body: WorkflowReuse, request: Request,
                                  user=Depends(get_current_user)):
     state, _, info, record, _, _ = _read(request, user, session_id, turn_id)
+    if 'template' in record:
+        raise HTTPException(409, 'Configure a new invocation in Templates and confirm a fresh preview.')
     intake, scope, image, draft = _inputs(record)
     sources = _source_status(state, user.id, scope)
     allowed = {source['id'] for source in sources if source['reusable']}

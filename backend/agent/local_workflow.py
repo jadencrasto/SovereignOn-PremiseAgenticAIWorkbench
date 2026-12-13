@@ -240,6 +240,11 @@ async def _compare(engine, run, user, public):
         if part['state'] != 'supported' or not _COMPARE.search(part['question']) or len(fields) != 2:
             continue
         left, right = fields
+        if getattr(run, 'template_comparison', False):
+            selected = {source.source_id for source in run.knowledge_scope.sources}
+            citations = {citation['number']: citation['source_id'] for citation in public['citations']}
+            if {citations.get(left['citation']), citations.get(right['citation'])} != selected:
+                continue
         if (left['attribute'] != right['attribute'] or left['conditions'] != right['conditions']
                 or left['citation'] == right['citation']):
             continue

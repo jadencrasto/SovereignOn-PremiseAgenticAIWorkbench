@@ -1,5 +1,43 @@
 import { apiRequest, ApiError } from './client';
 
+export type TemplateSource = { source_id: string; revision: number; digest: string; label: string;
+  passages: number; document?: { format: string } };
+export type TemplateField = 'question' | 'equipment' | 'attribute';
+export type WorkflowTemplate = {
+  id: string; version: number; name: string; purpose: string; category: string;
+  inputs: { id: TemplateField; label: string; kind: 'text' | 'attribute'; required: boolean; max_length: number | null }[];
+  source_count: number; available_formats: string[]; attributes: string[]; stages: string[];
+  output: string; limitations: string; review: string;
+  availability: 'available' | 'unavailable' | 'deprecated'; execution: 'confirmation_required';
+};
+export type TemplateInputs = Partial<Record<TemplateField, string>>;
+type SourceRef = Pick<TemplateSource, 'source_id' | 'revision' | 'digest'>;
+export type TemplateConfiguration = TemplateInputs & { template_id: string; version: number; sources: SourceRef[] };
+export type TemplateInvocation = { configuration: TemplateConfiguration; confirmed: true; expires_at: number; preview: string };
+export type TemplateRun = { id: string; version: number };
+export type HistoricalTemplateContext = {
+  template: TemplateRun;
+  objective: string;
+  sources: (Pick<TemplateSource, 'source_id' | 'revision' | 'label'> & { digest?: string })[];
+};
+export type TemplatePreview = {
+  state: 'confirmation_required'; template: WorkflowTemplate; inputs: TemplateInputs;
+  preview: string; expires_at: number; objective: string; model: string | null;
+  sources: (SourceRef & { label: string; format: string })[];
+};
+const templatesRoute = '/api/chat/workflow-templates';
+
+export function listWorkflowTemplates(signal: AbortSignal) {
+  return apiRequest<{ templates: WorkflowTemplate[] }>(templatesRoute, { cache: 'no-store', signal });
+}
+
+export function previewWorkflowTemplate(configuration: TemplateConfiguration, session_id: string, turn_id: string, signal: AbortSignal) {
+  return apiRequest<TemplatePreview>(templatesRoute + '/prepare', {
+    method: 'POST', cache: 'no-store', signal,
+    body: JSON.stringify({ configuration, session_id, turn_id }),
+  });
+}
+
 export function workflowRequestMessage(error: unknown, fallback: string): string {
   if (!(error instanceof ApiError)) return fallback;
   switch (error.status) {
@@ -23,6 +61,7 @@ export interface WorkflowSummary {
   updated_at: string;
   has_draft?: boolean;
   export_recorded?: boolean;
+  template?: TemplateRun;
 }
 export interface WorkflowDetail extends WorkflowSummary {
   attempt: number;

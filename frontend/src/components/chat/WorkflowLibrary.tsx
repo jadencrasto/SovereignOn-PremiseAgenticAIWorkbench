@@ -19,9 +19,10 @@ interface Props {
   refreshKey: number;
   onOpen: (item: WorkflowDetail, action: OpenAction, signal: AbortSignal, draftId?: string) => Promise<void>;
   onReuse: (template: ReusableWorkflow, signal: AbortSignal) => Promise<void>;
+  onConfigureTemplate?: (item: WorkflowDetail, signal: AbortSignal) => Promise<void>;
 }
 
-export function WorkflowLibrary({ refreshKey, onOpen, onReuse }: Props) {
+export function WorkflowLibrary({ refreshKey, onOpen, onReuse, onConfigureTemplate }: Props) {
   const [status, setStatus] = useState('');
   const [query, setQuery] = useState('');
   const [offset, setOffset] = useState(0);
@@ -74,7 +75,7 @@ export function WorkflowLibrary({ refreshKey, onOpen, onReuse }: Props) {
     return () => controller.abort();
   }, [selected, reload, refreshKey]);
 
-  const act = async (action: OpenAction | 'reuse', draftId?: string) => {
+  const act = async (action: OpenAction | 'reuse' | 'configure', draftId?: string) => {
     if (!selected || !detail || !sameWorkflow(selected, detail) || operation.current) return;
     detailRequest.current?.abort();
     const controller = new AbortController();
@@ -94,12 +95,16 @@ export function WorkflowLibrary({ refreshKey, onOpen, onReuse }: Props) {
           return;
         }
         setDetail(fresh);
-        if ((action === 'resume' || action === 'retry') &&
-          (fresh.attempt !== detail.attempt || fresh.plan_revision !== detail.plan_revision ||
-            (action === 'resume' ? fresh.can_resume : fresh.can_retry) !== true)) {
+        if (fresh.attempt !== detail.attempt || ((action === 'resume' || action === 'retry') &&
+          (fresh.plan_revision !== detail.plan_revision ||
+            (action === 'resume' ? fresh.can_resume : fresh.can_retry) !== true))) {
           setError('The workflow changed. Review its current state before continuing.');
         } else if (draftId && !fresh.drafts.some(draft => draft.id === draftId)) {
           setError('This draft is no longer available.');
+        } else if (action === 'configure') {
+          if (!detail.template || fresh.template?.id !== detail.template.id || fresh.template?.version !== detail.template.version) {
+            setError('The historical template could not be verified.');
+          } else await onConfigureTemplate?.(fresh, controller.signal);
         } else await onOpen(fresh, action, controller.signal, draftId);
       }
     } catch (err) {
@@ -131,6 +136,10 @@ export function WorkflowLibrary({ refreshKey, onOpen, onReuse }: Props) {
         <section aria-label="Workflow details" className="space-y-3">
           <h3 className="break-words font-semibold">{detail.objective}</h3>
           <p>{states[detail.state]} · {detail.conversation_title}</p>
+          {detail.template && <p className="break-all">
+            {detail.template.id} · Version {detail.template.version}. Configure a fresh run in Templates.
+            Saved source revisions are shown below. The complete configuration is unavailable for restoration.
+          </p>}
           <p className="text-xs text-slate-600">Saved attempt {detail.attempt}
             {detail.plan_revision != null && ` · Plan revision ${detail.plan_revision}`}
           </p>
@@ -167,8 +176,11 @@ export function WorkflowLibrary({ refreshKey, onOpen, onReuse }: Props) {
             </button>
             {draft.downloadable && <a className={actionStyle} href={workflowDownload(detail, draft)}>Download {draft.format.toUpperCase()}</a>}
           </article>)}
+          <p className="text-xs text-slate-600">Open the conversation to inspect this run. Use as new task prepares a separate preview when available.</p>
           <div className="flex flex-wrap gap-2">
             <button type="button" className={actionStyle} disabled={busy} onClick={() => void act('open')}>Open conversation</button>
+            {detail.template && onConfigureTemplate && <button type="button" className={actionStyle} disabled={busy}
+              onClick={() => void act('configure')}>Configure new template run</button>}
             {detail.can_resume === true && <button type="button" className={actionStyle} disabled={busy} onClick={() => void act('resume')}>Continue clarification</button>}
             {detail.can_retry === true && <button type="button" className={actionStyle} disabled={busy} onClick={() => void act('retry')}>Retry workflow</button>}
             {detail.can_reuse && !choices && <button type="button" className={actionStyle} disabled={busy} onClick={() => setChoices([])}>Use as new task</button>}
@@ -210,6 +222,7 @@ export function WorkflowLibrary({ refreshKey, onOpen, onReuse }: Props) {
                 onClick={() => { setDetail(undefined); setSelected(item); }}>{item.objective}</button>
               <p className="text-xs">{states[item.state]} · {item.conversation_title} · <time dateTime={item.updated_at}>
                 {new Date(item.updated_at).toLocaleString()}</time></p>
+              {item.template && <p className="text-xs break-all">{item.template.id} · Version {item.template.version}</p>}
               {item.export_recorded ? <p className="text-xs">Export recorded</p> : item.has_draft && <p className="text-xs">Draft available for review</p>}
             </li>)}
           </ul>

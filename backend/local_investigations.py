@@ -72,17 +72,36 @@ class InvestigationTransition(VersionGuard):
     operation: Operation
 
 
+class InvestigationProgress(StrictModel):
+    missing_information: bool
+    evidence: int
+    evidence_attention: int
+    conclusions: int
+    conclusion_attention: int
+    actions: int
+    action_attention: int
+    actions_completed: int
+    suggestions: int
+    suggestion_attention: int
+    report: Literal['none', 'stale', 'generated', 'acknowledged', 'rejected']
+
+
 class InvestigationSummary(StrictModel):
     id: InvestigationId
     title: ShortField
     updated_at: str
     version: int = Field(ge=1, le=MAX_VERSION)
     lifecycle: Lifecycle
+    equipment: ShortField | None
+    area: Description | None
+    problem: Description
+    progress: InvestigationProgress
 
 
 class InvestigationPage(StrictModel):
     items: list[InvestigationSummary] = Field(max_length=50)
     next_offset: int | None
+    lifecycle_counts: dict[Lifecycle, int]
 
 
 class InvestigationRecord(StrictModel):
@@ -144,6 +163,15 @@ def utc_now():
     return datetime.now(timezone.utc).isoformat(timespec='microseconds')
 
 
+def retire_suggestion_analysis(conn, record, version, now, state='invalidated'):
+    retired = conn.execute("""UPDATE investigation_suggestion_analyses SET state=?, updated_at=?
+        WHERE owner_id=? AND investigation_id=? AND state IN ('requested','completed') RETURNING id""",
+        (state, now, record.owner_id, record.id)).fetchone()
+    if retired:
+        append_investigation_event(conn, record.owner_id, record.id, version,
+                                   'suggestion_analysis_' + state, {'analysis_id': retired[0]})
+
+
 def unpack(row):
     if row[4] != 1:
         raise ValueError('Unsupported investigation content schema.')
@@ -169,22 +197,87 @@ class InvestigationStore:
         with read_only_connection(self.path) as conn:
             return unpack(self._row(conn, owner, investigation_id))
 
-    def list(self, owner, limit, offset, lifecycle=None):
+    def list(self, owner, limit, offset, lifecycle=None, query=''):
         with read_only_connection(self.path) as conn:
-            if lifecycle is None:
-                rows = conn.execute(f'''SELECT {COLUMNS} FROM local_investigations WHERE owner_id=?
-                                        ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?''',
-                                    (owner, limit + 1, offset)).fetchall()
-            else:
-                rows = conn.execute(f'''SELECT {COLUMNS} FROM local_investigations WHERE owner_id=? AND lifecycle=?
-                                        ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?''',
-                                    (owner, lifecycle, limit + 1, offset)).fetchall()
+            conn.execute('BEGIN')
+            counts = dict.fromkeys(_TRANSITIONS, 0)
+            counts.update(conn.execute("""SELECT lifecycle,count(*) FROM local_investigations
+                                          WHERE owner_id=? GROUP BY lifecycle""", (owner,)))
+            params = {'owner': owner, 'lifecycle': lifecycle, 'query': query.strip().lower(),
+                      'limit': limit + 1, 'offset': offset}
+            rows = conn.execute("""
+                WITH page AS MATERIALIZED (
+                    SELECT * FROM local_investigations
+                    WHERE owner_id=:owner AND (:lifecycle IS NULL OR lifecycle=:lifecycle)
+                    AND (:query='' OR instr(lower(json_extract(content,'$.title')),:query)>0
+                        OR instr(lower(json_extract(content,'$.equipment')),:query)>0
+                        OR instr(lower(json_extract(content,'$.area')),:query)>0
+                        OR instr(lower(json_extract(content,'$.problem')),:query)>0)
+                    ORDER BY updated_at DESC,id DESC LIMIT :limit OFFSET :offset
+                ),
+                evidence AS (
+                    SELECT e.investigation_id,count(*) AS total,sum(e.verification<>'verified') AS attention
+                    FROM page p JOIN investigation_evidence e ON e.owner_id=p.owner_id AND e.investigation_id=p.id
+                    WHERE e.active=1 GROUP BY e.investigation_id
+                ),
+                conclusions AS (
+                    SELECT c.investigation_id,count(*) AS total,sum(c.review IN ('unreviewed','needs_clarification')) AS attention,
+                           max(json_extract(c.content,'$.category')='Missing information and limitations'
+                               AND c.review<>'rejected') AS missing
+                    FROM page p JOIN investigation_conclusions c ON c.owner_id=p.owner_id AND c.investigation_id=p.id
+                    WHERE c.active=1 GROUP BY c.investigation_id
+                ),
+                actions AS (
+                    SELECT a.investigation_id,count(*) AS total,
+                           sum(a.status='Proposed' OR a.review IN ('unreviewed','needs_clarification')) AS attention,
+                           sum(a.status='Completed') AS completed
+                    FROM page p JOIN investigation_actions a ON a.owner_id=p.owner_id AND a.investigation_id=p.id
+                    WHERE a.active=1 GROUP BY a.investigation_id
+                ),
+                suggestions AS (
+                    SELECT a.investigation_id,count(*) AS total,
+                           sum(s.review IN ('unreviewed','needs_clarification')) AS attention
+                    FROM page p JOIN investigation_suggestion_analyses a ON a.owner_id=p.owner_id AND a.investigation_id=p.id
+                    JOIN investigation_suggestions s ON s.owner_id=a.owner_id AND s.investigation_id=a.investigation_id AND s.analysis_id=a.id
+                    WHERE a.state='completed' AND a.current_version=p.version
+                          AND s.action_id IS NULL AND s.conclusion_id IS NULL
+                    GROUP BY a.investigation_id
+                )
+                SELECT p.id,p.owner_id,p.created_at,p.updated_at,p.schema_version,p.version,p.lifecycle,p.content,
+                       p.transitioned_by,p.transitioned_at,
+                       coalesce(c.missing,0), coalesce(e.total,0),coalesce(e.attention,0),
+                       coalesce(c.total,0),coalesce(c.attention,0),coalesce(a.total,0),coalesce(a.attention,0),coalesce(a.completed,0),
+                       coalesce(s.total,0),coalesce(s.attention,0),
+                       CASE WHEN r.id IS NULL THEN 'none' WHEN snap.investigation_version<>p.version THEN 'stale'
+                            ELSE r.state END
+                FROM page p
+                LEFT JOIN evidence e ON e.investigation_id=p.id
+                LEFT JOIN conclusions c ON c.investigation_id=p.id
+                LEFT JOIN actions a ON a.investigation_id=p.id
+                LEFT JOIN suggestions s ON s.investigation_id=p.id
+                LEFT JOIN investigation_final_reports r ON r.owner_id=p.owner_id AND r.investigation_id=p.id AND r.revision=(
+                    SELECT max(revision) FROM investigation_final_reports WHERE owner_id=p.owner_id AND investigation_id=p.id)
+                LEFT JOIN investigation_snapshots snap ON snap.owner_id=p.owner_id AND snap.investigation_id=p.id AND snap.id=r.snapshot_id
+                ORDER BY p.updated_at DESC,p.id DESC
+            """, params).fetchall()
         items = []
         for row in rows[:limit]:
             item = unpack(row)
-            items.append(InvestigationSummary(id=item.id, title=item.content.title, updated_at=item.updated_at,
-                                              version=item.version, lifecycle=item.lifecycle))
-        return InvestigationPage(items=items, next_offset=offset + limit if len(rows) > limit else None)
+            missing, *metrics = row[10:]
+            progress = InvestigationProgress(
+                missing_information=bool(missing or (item.content.unknowns or '').strip()),
+                **dict(zip(('evidence', 'evidence_attention', 'conclusions', 'conclusion_attention',
+                            'actions', 'action_attention', 'actions_completed', 'suggestions', 'suggestion_attention', 'report'),
+                           metrics, strict=True)),
+            )
+            items.append(InvestigationSummary(
+                id=item.id, title=item.content.title, updated_at=item.updated_at, version=item.version,
+                lifecycle=item.lifecycle, equipment=item.content.equipment, area=item.content.area,
+                problem=item.content.problem[:239] + '…' if len(item.content.problem) > 240 else item.content.problem,
+                progress=progress,
+            ))
+        next_offset = offset + limit if len(rows) > limit and offset + limit <= 10_000 else None
+        return InvestigationPage(items=items, next_offset=next_offset, lifecycle_counts=counts)
 
     def create(self, owner, content):
         investigation_id = uuid4().hex
@@ -221,4 +314,5 @@ class InvestigationStore:
             kind = 'content_updated' if isinstance(change, InvestigationUpdate) else 'lifecycle_transition'
             payload = {} if isinstance(change, InvestigationUpdate) else {'from': current.lifecycle, 'to': target}
             append_investigation_event(conn, owner, investigation_id, current.version + 1, kind, payload)
+            retire_suggestion_analysis(conn, current, current.version + 1, now)
             return unpack(self._row(conn, owner, investigation_id))

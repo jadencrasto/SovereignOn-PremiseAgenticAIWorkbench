@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { apiRequest, ApiError } from '../../api/client';
+import type { TemplateSource } from '../../api/workflows';
+import type { CitationCue } from './EvidenceInspection';
 import { DocumentComparison, type ComparisonSource } from './DocumentComparison';
 import { MaintenanceInvestigation, SavedMaintenanceInvestigation } from './MaintenanceInvestigation';
 
@@ -65,7 +67,7 @@ function sourceChangeError(failure: unknown, file: File | null): string {
 }
 
 export function LocalKnowledgePanel({ available, checking, active, setActive, selection, setSelection, onRevision,
-  onInventory, onAskSource, comparisonModel, comparisonContext, investigationRetention }: {
+  onInventory, onTemplateInventory, onAskSource, comparisonModel, comparisonContext, investigationRetention, citationHandoff }: {
   available: boolean;
   checking?: boolean;
   active: boolean;
@@ -74,10 +76,12 @@ export function LocalKnowledgePanel({ available, checking, active, setActive, se
   setSelection: (selection: string[] | null) => void;
   onRevision: () => void;
   onInventory?: (usableIds: string[] | undefined) => void;
+  onTemplateInventory?: (sources: TemplateSource[] | undefined) => void;
   onAskSource?: (sourceId: string) => void;
   comparisonModel?: string;
   comparisonContext?: string;
   investigationRetention?: 'durable' | 'disposable';
+  citationHandoff?: CitationCue;
 }) {
   const [corpus, setCorpus] = useState<Corpus>();
   const [listError, setListError] = useState(false);
@@ -94,11 +98,14 @@ export function LocalKnowledgePanel({ available, checking, active, setActive, se
     setLoading(true);
     setListError(false);
     onInventory?.(undefined);
+    onTemplateInventory?.(undefined);
     try {
       const report = await apiRequest<Corpus>(endpoint, { signal: controller.signal, cache: 'no-store' });
       if (!Array.isArray(report?.sources)) throw new Error('Invalid source inventory');
       if (!controller.signal.aborted) {
         setCorpus(report);
+        onTemplateInventory?.(report.sources.filter(source =>
+          !source.document || report.document_formats?.includes(source.document.format)));
         onInventory?.(report.sources.filter(source => source.passages > 0).map(source => source.source_id));
       }
     } catch {
@@ -109,7 +116,7 @@ export function LocalKnowledgePanel({ available, checking, active, setActive, se
     } finally {
       if (!controller.signal.aborted) setLoading(false);
     }
-  }, [onInventory]);
+  }, [onInventory, onTemplateInventory]);
 
   useEffect(() => {
     setAction(undefined);
@@ -118,6 +125,7 @@ export function LocalKnowledgePanel({ available, checking, active, setActive, se
       setListError(false);
       setLoading(false);
       onInventory?.(undefined);
+      onTemplateInventory?.(undefined);
       return;
     }
     void refresh();
@@ -138,9 +146,10 @@ export function LocalKnowledgePanel({ available, checking, active, setActive, se
       channel.current = undefined;
       window.removeEventListener('focus', update);
     };
-  }, [available, onInventory, onRevision, refresh]);
+  }, [available, onInventory, onTemplateInventory, onRevision, refresh]);
 
   const formats = ['txt', 'md', ...(corpus?.document_formats ?? [])];
+  const missingParsers = ['pdf', 'docx', 'xlsx'].filter(format => !formats.includes(format));
   const accept = formats.map(format => `.${format}`).join(',');
   const change = async (file: File | null, source?: Source) => {
     if (!available || !corpus || loading || mutation.current || (!file && !source)) return;
@@ -220,9 +229,10 @@ export function LocalKnowledgePanel({ available, checking, active, setActive, se
         Use general chat
       </button>}
       {available && (
-        <div className="mt-2 max-h-56 space-y-2 overflow-y-auto text-xs">
-          <p>Registered sources are searched by text match in this local profile.</p>
-          {corpus && <p>Import formats: {formats.map(format => format.toUpperCase()).join(', ')}.</p>}
+        <div className="mt-2 max-h-[38dvh] space-y-2 overflow-y-auto text-xs">
+          <p>Registered sources are available for text matching in the local corpus. Composer image attachments are conversation inputs separate from the corpus.</p>
+          {corpus && !loading && <p>Import formats · {formats.map(format => format.toUpperCase()).join(', ')}.
+            {missingParsers.length > 0 && ` Unavailable parsers · ${missingParsers.map(format => format.toUpperCase()).join(', ')}.`}</p>}
           {loading && <p role="status">Loading local sources…</p>}
           {!loading && corpus?.sources.length === 0 && <p>No local sources registered. Import a file, then choose a source to ask about it in Chat.</p>}
           {listError && <p role="alert">Local sources could not be loaded.</p>}
@@ -236,7 +246,7 @@ export function LocalKnowledgePanel({ available, checking, active, setActive, se
             Answer from local sources
           </label>
           {active && <fieldset className="flex flex-wrap gap-3">
-            <legend className="font-medium">Sources for the next question</legend>
+            <legend className="font-medium">Registered source scope for the next task</legend>
             <label className="flex items-center gap-1">
               <input type="radio" checked={selection === null} onChange={() => setSelection(null)} />
               All my registered local sources
@@ -245,6 +255,10 @@ export function LocalKnowledgePanel({ available, checking, active, setActive, se
               <input type="radio" checked={selection !== null} onChange={() => setSelection([])} />
               Selected sources
             </label>
+            {corpus && !loading && !busy && <p className="basis-full break-words">{selection === null
+              ? 'The server checks the registered revisions when preparing the task.'
+              : corpus.sources.filter(source => selection.includes(source.source_id))
+                .map(source => `${source.label} (revision ${source.revision})`).join(', ')}</p>}
             {selection?.length === 0 && <span role="status">Choose at least one registered source.</span>}
             {corpus && selection?.some(id => !corpus.sources.some(source => source.source_id === id)) &&
               <button type="button" className="underline" onClick={() => setSelection(
@@ -314,8 +328,11 @@ export function LocalKnowledgePanel({ available, checking, active, setActive, se
           <DocumentComparison key={comparisonContext} sources={corpus?.sources} model={comparisonModel}
             checking={loading || busy || !corpus && !listError} />
           {investigationRetention === 'durable' ?
-            <SavedMaintenanceInvestigation key={`investigation:${comparisonContext ?? ''}`} sources={corpus?.sources} model={comparisonModel}
-              checking={loading || busy || !corpus && !listError} /> :
+            <div className="space-y-2 border-t pt-2">
+              <h2 id="saved-investigations-entry" tabIndex={-1} className="font-semibold focus-visible:outline">Saved investigations</h2>
+              <SavedMaintenanceInvestigation key={`investigation:${comparisonContext ?? ''}`} sources={corpus?.sources} model={comparisonModel}
+                checking={loading || busy || !corpus && !listError} citationHandoff={citationHandoff} />
+            </div> :
             <MaintenanceInvestigation key={`investigation:${comparisonContext ?? ''}`} sources={corpus?.sources} model={comparisonModel}
               checking={loading || busy || !corpus && !listError} />}
         </div>

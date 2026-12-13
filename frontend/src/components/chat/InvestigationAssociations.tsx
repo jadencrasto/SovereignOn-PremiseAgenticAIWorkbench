@@ -8,7 +8,7 @@ const reviews = {
   unreviewed: 'Unreviewed', reviewed: 'Reviewed', needs_clarification: 'Needs clarification',
   rejected: 'Rejected', accepted_for_investigation: 'Accepted for investigation',
 } as const;
-type Association = {
+export type Association = {
   id: string; version: number; role: Role; reference: Selection['reference'];
   location: Pick<Selection['citation'], 'passage_id' | 'line' | 'line_end' | 'start' | 'end' | 'document_locator'>;
   label: string; rationale: string | null; verification: 'verified' | 'stale' | 'unconfirmed'; proof: Hit | null;
@@ -50,7 +50,7 @@ export function useInvestigationAssociations(record: SavedInvestigation | undefi
   const [drafts, setDrafts] = useState<Record<string, { rationale?: string; review?: keyof typeof reviews; acknowledged?: boolean; acknowledgedVersion?: number }>>({});
   const request = useRef<AbortController | null>(null);
   const inference = useRef<AbortController | null>(null);
-  const scope = JSON.stringify([record?.id, record?.version, inventoryScope, refresh]);
+  const scope = JSON.stringify([record?.owner_id, record?.id, record?.version, inventoryScope, refresh]);
   const analysisScope = JSON.stringify([scope, selected, model]);
   const latestAnalysis = useRef(analysisScope);
   latestAnalysis.current = analysisScope;
@@ -116,7 +116,7 @@ export function useInvestigationAssociations(record: SavedInvestigation | undefi
       return true;
     } catch (error) {
       if (!controller.signal.aborted && latest.current === scope) {
-        if (error instanceof ApiError && error.status === 409) {
+        if (!(error instanceof ApiError) || error.status === 408 || error.status === 409 || error.status >= 500) {
           setPage(undefined);
           setReport(undefined);
           setAnalysis(undefined);

@@ -98,9 +98,28 @@ function mount(t, { integrated = false, savedLibrary = false } = {}) {
   associations.require = name => ({ react, 'react/jsx-runtime': jsxRuntime, '../../api/client': { ApiError, apiRequest },
     './InvestigationEvidence': evidence.exports })[name];
   associations._compile(compile(associationsFile), associationsFile);
+  const savedPlanFile = path.join(path.dirname(file), 'SavedInvestigationPlan.tsx');
+  const savedPlan = new Module(savedPlanFile, module);
+  savedPlan.require = name => ({ react, 'react/jsx-runtime': jsxRuntime, '../../api/client': { ApiError, apiRequest },
+    './InvestigationConclusion': conclusion.exports, './InvestigationEvidence': evidence.exports })[name];
+  savedPlan._compile(compile(savedPlanFile), savedPlanFile);
+  const savedSuggestionsFile = path.join(path.dirname(file), 'SavedConclusionSuggestions.tsx');
+  const savedSuggestions = new Module(savedSuggestionsFile, module);
+  savedSuggestions.require = name => ({ react, 'react/jsx-runtime': jsxRuntime, '../../api/client': { ApiError, apiRequest },
+    './InvestigationEvidence': evidence.exports })[name];
+  savedSuggestions._compile(compile(savedSuggestionsFile), savedSuggestionsFile);
+  const finalReportFile = path.join(path.dirname(file), 'SavedFinalInvestigationReport.tsx');
+  const finalReport = new Module(finalReportFile, module);
+  finalReport.require = name => ({ react, 'react/jsx-runtime': jsxRuntime, '../../api/client': { ApiError, apiRequest },
+    './InvestigationConclusion': conclusion.exports, './InvestigationEvidence': evidence.exports,
+    './InvestigationPersistence': persistence.exports })[name];
+  finalReport._compile(compile(finalReportFile), finalReportFile);
   mod.require = name => ({ react, 'react/jsx-runtime': jsxRuntime, '../../api/client': { ApiError, apiRequest },
     './InvestigationAssociations': associations.exports, './InvestigationPersistence': persistence.exports, './HistoricalComparison': historicalComparison.exports, './HistoricalInvestigations': historical.exports, './ConclusionSuggestions': suggestions.exports, './InvestigationConclusion': conclusion.exports, './InvestigationReport': report.exports, './MaintenanceTimeline': timeline.exports, './InvestigationEvidence': evidence.exports,
     './investigationTemplates': templates.exports, './InvestigationTemplateForm': templateForm.exports,
+    './SavedInvestigationPlan': savedPlan.exports,
+    './SavedConclusionSuggestions': savedSuggestions.exports,
+    './SavedFinalInvestigationReport': finalReport.exports,
     './CrossDocumentConsistency': { CrossDocumentConsistency: 'CrossDocumentConsistency' } })[name];
   mod._compile(compile(file), file);
   const loadChild = (name, imports) => {
@@ -119,6 +138,7 @@ function mount(t, { integrated = false, savedLibrary = false } = {}) {
   const render = () => {
     parent.reset();
     if (savedLibrary) return persistence.exports.InvestigationLibrary({
+      citationHandoff: props.citationHandoff,
       children: (session, key) => jsx('investigation-session', { session, key }),
     });
     const tree = mod.exports.MaintenanceInvestigation(props);
@@ -140,6 +160,8 @@ function mount(t, { integrated = false, savedLibrary = false } = {}) {
     value && typeof value === 'object' ? text(children(value)) : ['string', 'number'].includes(typeof value) ? String(value) : '';
   const action = (label, index = 0) => nodes(render()).filter(node => node.type === 'button' &&
     (text(node) === label || node.props['aria-label'] === label))[index]?.props;
+  const disabledByFieldset = label => nodes(render()).some(node => node.type === 'fieldset' && node.props.disabled &&
+    nodes(children(node)).some(child => child.type === 'button' && text(child) === label));
   const panels = () => nodes(render()).filter(node => node.type === 'section' && node.props.id?.startsWith('investigation-fixture-'));
   const activePanel = () => panels().find(node => !node.props.hidden);
   const comparison = () => nodes(render()).filter(node => node.type === 'CrossDocumentConsistency');
@@ -166,7 +188,9 @@ function mount(t, { integrated = false, savedLibrary = false } = {}) {
   };
   const unmount = () => { parent.unmount(); child.unmount(); };
   t.after(unmount);
-  return { props, calls, action, checklist, enter, create, unmount, ApiError, controls,
+  return { props, calls, action, checklist, enter, create, unmount, ApiError, controls, disabledByFieldset,
+    libraryText: () => text(render()),
+    submitLibraryFilters: () => nodes(render()).find(node => node.type === 'form').props.onSubmit({ preventDefault() {} }),
     savedSession: () => nodes(render()).find(node => node.type === 'investigation-session').props, templates: templates.exports, conclusion: conclusion.exports,
     // Legacy workflow assertions inspect the mounted investigation panels. Navigation fixtures inspect only the active panel.
     text: () => text(identity()) + (activePanel()?.props.id.endsWith('-report') ? text(activePanel()) :
@@ -2632,9 +2656,9 @@ test('L41.1 unavailable persistence never creates a transient record and late re
   view.enter('Investigation title', 'Unsaved draft');
   view.enter('Reported problem', 'Reported vibration');
   view.action('Create saved investigation').onClick();
-  view.calls.at(-1).reject(new view.ApiError(503, 'INVESTIGATION_UNAVAILABLE'));
+  view.calls.at(-1).reject(new view.ApiError(422, 'INVESTIGATION_INVALID'));
   await tick();
-  assert.match(view.text(), /persistence unavailable.*Changes are unsaved/s);
+  assert.match(view.text(), /Investigation content was rejected/);
   assert.equal(view.controls('Investigation title')[0].props.value, 'Unsaved draft');
   assert.doesNotMatch(view.text(), /Saved to SQLite|Investigation started/);
   view.action('Create saved investigation').onClick();
@@ -2697,6 +2721,112 @@ async function loadSavedEvidence(view, items = [], version = 1) {
   request.resolve({ version, items });
   await tick();
 }
+
+function citationHandoff(controller) {
+  const { excerpt, ...identity } = hit.citation;
+  return { owner: 'synthetic-owner', sessionId: 'chat', turnId: 'turn', attempt: 1, messageId: 'reply',
+    signal: controller.signal, citation: { ...identity, start: 5, end: 27, line_end: 1 } };
+}
+
+test('citation destination requires explicit choice and preserves the existing dirty switch guard', async t => {
+  const previousWindow = global.window;
+  let allowSwitch = false;
+  global.window = {
+    location: { href: 'http://127.0.0.1:8000/?investigation=' + savedId }, history: { replaceState() {} },
+    addEventListener() {}, removeEventListener() {}, confirm: () => allowSwitch,
+  };
+  t.after(() => { global.window = previousWindow; });
+  const view = mount(t, { savedLibrary: true });
+  const controller = new AbortController();
+  view.props.citationHandoff = citationHandoff(controller);
+  view.savedSession();
+  view.calls[0].resolve(persistedInvestigation());
+  await tick();
+  assert.equal(view.savedSession().session.citationSearch, undefined);
+  view.savedSession().session.onDirty(true);
+  view.action('Choose an investigation for cited passage').onClick();
+  view.calls.at(-1).resolve({ items: [{ id: savedId, title: 'Persisted pump', lifecycle: 'draft', version: 1 }],
+    next_offset: null });
+  await tick();
+  view.action('Find cited passage in Persisted pump').onClick();
+  assert.equal(view.calls.length, 2);
+  assert.equal(view.savedSession().session.citationSearch, undefined);
+  allowSwitch = true;
+  view.action('Find cited passage in Persisted pump').onClick();
+  view.calls.at(-1).resolve(persistedInvestigation());
+  await tick();
+  const destination = view.savedSession().session;
+  assert.equal(destination.initialArea, 'evidence');
+  assert.equal(destination.citationSearch, view.props.citationHandoff);
+  assert.equal(destination.citationSearchAvailable, true);
+  assert.ok(view.calls.every(call => !call.options.method));
+  controller.abort();
+  assert.equal(view.savedSession().session.citationSearchAvailable, false);
+});
+
+test('exact citation search uses the canonical hit and only Add passage attaches it', async t => {
+  const view = mount(t);
+  const controller = new AbortController();
+  const cue = citationHandoff(controller);
+  const initial = persistedInvestigation();
+  const exact = { ...hit, citation: { ...hit.citation, start: 5, end: 27, line_end: 1 } };
+  view.props.session = { initial, initialArea: 'evidence', citationSearch: cue, citationSearchAvailable: true,
+    onPersisted() {}, onDirty() {} };
+  await loadSavedEvidence(view);
+  view.enter('Search terms', 'vibration');
+  view.action('Search passages').onClick();
+  let request = view.calls.at(-1);
+  assert.match(request.url, /\/investigation\/search$/);
+  const { source_id, revision, digest } = source;
+  assert.deepEqual(JSON.parse(request.options.body), { query: 'vibration', source: { source_id, revision, digest } });
+  request.resolve({ items: [
+    { ...exact, reference: { ...reference, revision: 2 } },
+    { ...exact, reference: { ...reference, source_id: 'f'.repeat(32) } },
+    { ...exact, reference: { ...reference, digest: 'f'.repeat(64) } },
+    { ...exact, reference: { ...reference, passage: 1 } },
+    { ...exact, citation: { ...exact.citation, start: 6 } },
+    { ...exact, citation: { ...exact.citation, document_locator: { format: 'pdf', page: 3, block: 3 } } },
+  ] });
+  await tick();
+  assert.match(view.visibleText(), /exact cited passage was not found/);
+  assert.equal(view.action('Add passage'), undefined);
+  assert.equal(view.calls.filter(call => call.url.endsWith('/evidence') && call.options.method === 'POST').length, 0);
+  view.action('Search passages').onClick();
+  request = view.calls.at(-1);
+  request.resolve({ items: [exact] });
+  await tick();
+  view.action('Add passage').onClick();
+  assert.deepEqual(JSON.parse(view.calls.at(-1).options.body), {
+    expected_version: 1, role: 'current', reference, location: {
+      passage_id: exact.citation.passage_id, line: 1, line_end: 1, start: 5, end: 27,
+      document_locator: exact.citation.document_locator,
+    },
+  });
+  view.calls.at(-1).resolve({ version: 2 });
+  await tick();
+  controller.abort();
+  assert.equal(view.action('Search passages').disabled, true);
+  assert.equal(view.action('Add passage'), undefined);
+  view.action('Use ordinary evidence search').onClick();
+  assert.equal(view.controls('Source scope')[0].props.value, '');
+});
+
+test('a revoked citation cue cannot publish a late search result', async t => {
+  const view = mount(t);
+  const controller = new AbortController();
+  view.props.session = { initial: persistedInvestigation(), initialArea: 'evidence',
+    citationSearch: citationHandoff(controller), citationSearchAvailable: true, onPersisted() {}, onDirty() {} };
+  await loadSavedEvidence(view);
+  view.enter('Search terms', 'vibration');
+  view.action('Search passages').onClick();
+  const request = view.calls.at(-1);
+  controller.abort();
+  view.props.session.citationSearchAvailable = false;
+  request.resolve({ items: [{ ...hit, citation: { ...hit.citation, start: 5, end: 27, line_end: 1 } }] });
+  await tick();
+  assert.equal(view.action('Add passage'), undefined);
+  assert.match(view.visibleText(), /unavailable for exact search/);
+});
 
 test('L41.2 durable current collection sends exact association commands and uses authoritative versions', async t => {
   const view = mount(t);
@@ -2810,4 +2940,799 @@ test('L41.2 Historical Investigations links an exact passage as a saved historic
   view.go('Evidence');
   assert.match(view.visibleText(), /No saved associations in this role/);
   assert.doesNotMatch(view.visibleText(), /Reported pressure limit/);
+});
+
+function savedPlanPage(version, conclusions = [], actions = [], investigation_id = savedId) {
+  return { investigation_id, version, conclusions, actions };
+}
+
+function savedPlanReply(view, page) {
+  view.visibleText();
+  const request = view.calls.findLast(call => call.url.endsWith('/plan?expected_version=' + page.version));
+  assert.ok(request);
+  request.resolve(page);
+  return tick();
+}
+
+function savedPlanConclusion(changes = {}) {
+  return { id: 'e'.repeat(32), version: 1, review: 'unreviewed', review_note: '', reviewed_at: null, reviewed_by: null,
+    content: { category: 'Supported findings', description: 'Investigator wording', origin: 'User-reported', context: '', resolution: '' },
+    evidence: [], ...changes };
+}
+
+test('L42.1 saved conclusion loading, current association selection, review and navigation use authoritative versions', async t => {
+  const view = mount(t);
+  let dirty = false;
+  view.props.session = { initial: persistedInvestigation(), onPersisted() {}, onDirty(value) { dirty = value; } };
+  const association = savedAssociation(hit, 'current');
+  await loadSavedEvidence(view, [association]);
+  assert.equal(view.calls.length, 1);
+  view.go('Conclusion and Actions');
+  view.visibleText();
+  assert.match(view.visibleText(), /Loading saved conclusions and actions/);
+  await savedPlanReply(view, savedPlanPage(1));
+  view.action('Add saved conclusion').onClick();
+  view.enter('Conclusion category', 'Supported findings');
+  view.enter('Investigator description', '  Investigator wording  ');
+  view.enter('Current evidence · manual.pdf', true);
+  const before = view.calls.length;
+  view.go('Evidence');
+  view.go('Conclusion and Actions');
+  assert.equal(view.calls.length, before);
+  assert.match(view.visibleText(), /Unsaved conclusion draft/);
+  assert.equal(dirty, true);
+  view.action('Save to investigation').onClick();
+  const save = view.calls.at(-1);
+  assert.match(save.url, /\/conclusions$/);
+  assert.deepEqual(JSON.parse(save.options.body).evidence, [{ id: association.id, version: 1 }]);
+  assert.equal(JSON.parse(save.options.body).content.description, '  Investigator wording  ');
+  assert.doesNotMatch(save.options.body, /excerpt|locator|historical/);
+  const row = savedPlanConclusion({ evidence: [{ ...association, proof: undefined }] });
+  save.resolve({ investigation_id: savedId, version: 2, id: row.id, record_version: 1 });
+  await tick();
+  await savedPlanReply(view, savedPlanPage(2, [row]));
+  assert.match(view.visibleText(), /Verified at last check/);
+  assert.match(view.visibleText(), /Saved to SQLite/);
+  assert.equal(dirty, false);
+  view.action('Review').onClick();
+  view.enter('Review decision', 'accepted');
+  assert.equal(view.action('Save to investigation').disabled, true);
+  view.enter('I acknowledge', true);
+  view.action('Save to investigation').onClick();
+  const review = view.calls.at(-1);
+  assert.deepEqual(JSON.parse(review.options.body), { expected_version: 2, id: row.id, expected_record_version: 1,
+    operation: 'review', review: 'accepted', note: '', acknowledge_limitations: true });
+  review.reject(new view.ApiError(409, 'INVESTIGATION_VERSION_CONFLICT'));
+  await tick();
+  view.action('Reload investigation version').onClick();
+  view.calls.at(-1).resolve(persistedInvestigation({ version: 3 }));
+  await tick();
+  await savedPlanReply(view, savedPlanPage(3, [{ ...row, version: 2 }]));
+  view.action('Keep draft and use loaded version').onClick();
+  assert.equal(view.controls('I acknowledge', true)[0].props.checked, false);
+  assert.equal(view.action('Save to investigation').disabled, true);
+  view.enter('I acknowledge', true);
+  view.action('Save to investigation').onClick();
+  assert.equal(JSON.parse(view.calls.at(-1).options.body).expected_record_version, 2);
+  view.calls.at(-1).resolve({ investigation_id: savedId, version: 4, id: row.id, record_version: 3 });
+  await tick();
+  await savedPlanReply(view, savedPlanPage(4, [{ ...row, version: 3, review: 'accepted', reviewed_at: '2026-12-12T00:00:00+00:00' }]));
+  assert.match(view.visibleText(), /Accepted for this investigation/);
+  assert.doesNotMatch(view.visibleText(), /Analyze investigation with local AI/);
+});
+
+test('L42.1 saved action conflict keeps the draft until explicit reconciliation and rejects an obsolete response', async t => {
+  const view = mount(t);
+  view.props.session = { initial: persistedInvestigation(), onPersisted() {}, onDirty() {} };
+  await loadSavedEvidence(view);
+  view.go('Conclusion and Actions');
+  const row = { id: 'd'.repeat(32), version: 1, review: 'unreviewed', review_note: '', status: 'Proposed',
+    reviewed_at: null, reviewed_by: null, relationship: 'unlinked', conclusion_id: null,
+    content: { description: 'Ask for the log', role: 'Investigator', rationale: 'Verify timing', priority: 'Normal', due: '', notes: '' } };
+  await savedPlanReply(view, savedPlanPage(1, [], [row]));
+  view.action('Edit action').onClick();
+  view.enter('Action description', 'Unsaved wording to reconcile');
+  view.action('Save to investigation').onClick();
+  view.calls.at(-1).reject(new view.ApiError(409, 'INVESTIGATION_VERSION_CONFLICT'));
+  await tick();
+  assert.match(view.visibleText(), /Conflict/);
+  assert.equal(view.controls('Action description')[0].props.value, 'Unsaved wording to reconcile');
+  view.action('Reload investigation version').onClick();
+  view.calls.at(-1).resolve(persistedInvestigation({ version: 2 }));
+  await tick();
+  await savedPlanReply(view, savedPlanPage(2, [], [{ ...row, version: 2, content: { ...row.content, description: 'Server edit' } }]));
+  assert.match(view.visibleText(), /Server edit/);
+  assert.equal(view.action('Save to investigation').disabled, true);
+  view.action('Keep draft and use loaded version').onClick();
+  assert.equal(view.controls('Action description')[0].props.value, 'Unsaved wording to reconcile');
+  view.action('Save to investigation').onClick();
+  const save = view.calls.at(-1);
+  assert.equal(JSON.parse(save.options.body).expected_record_version, 2);
+  assert.equal(JSON.parse(save.options.body).expected_version, 2);
+  view.unmount();
+  assert.equal(save.options.signal.aborted, true);
+  save.resolve({ investigation_id: savedId, version: 3, record_version: 3, id: row.id });
+  await tick();
+  const replacement = mount(t);
+  replacement.props.session = { initial: persistedInvestigation({ id: 'b'.repeat(32), owner_id: 'replacement' }),
+    onPersisted() {}, onDirty() {} };
+  await loadSavedEvidence(replacement);
+  replacement.go('Conclusion and Actions');
+  replacement.visibleText();
+  replacement.calls.at(-1).resolve(savedPlanPage(1, [], [row], savedId));
+  await tick();
+  assert.doesNotMatch(replacement.visibleText(), /Ask for the log|Unsaved wording/);
+  assert.match(replacement.visibleText(), /could not confirm/);
+});
+
+test('L42.1 saved action status is explicit and read-only mode shows stale evidence without excerpts', async t => {
+  const view = mount(t);
+  view.props.session = { initial: persistedInvestigation(), onPersisted() {}, onDirty() {} };
+  await loadSavedEvidence(view);
+  view.go('Conclusion and Actions');
+  await savedPlanReply(view, savedPlanPage(1));
+  view.action('Add saved action').onClick();
+  view.enter('Action description', 'Request the maintenance log');
+  view.enter('Rationale', 'Verify when the observation was reported.');
+  view.enter('Responsible role', 'Investigator');
+  view.action('Save to investigation').onClick();
+  const request = view.calls.at(-1);
+  assert.match(request.url, /\/actions$/);
+  const body = JSON.parse(request.options.body);
+  assert.equal(body.operation, 'create');
+  assert.equal(body.status, undefined);
+  const action = { id: 'd'.repeat(32), version: 1, status: 'Proposed', review: 'unreviewed', review_note: '',
+    content: body.content, conclusion_id: null, relationship: 'unlinked' };
+  request.resolve({ investigation_id: savedId, id: action.id, version: 2, record_version: 1 });
+  await tick();
+  await savedPlanReply(view, savedPlanPage(2, [], [action]));
+  view.action('Change action status').onClick();
+  view.enter('Action status', 'Completed');
+  view.action('Save to investigation').onClick();
+  assert.deepEqual(JSON.parse(view.calls.at(-1).options.body), { expected_version: 2, expected_record_version: 1,
+    id: action.id, operation: 'status', status: 'Completed' });
+  const archive = mount(t);
+  archive.props.session = { initial: persistedInvestigation({ lifecycle: 'archived' }), onPersisted() {}, onDirty() {} };
+  await loadSavedEvidence(archive);
+  archive.go('Conclusion and Actions');
+  const row = savedPlanConclusion({ evidence: [{ ...savedAssociation(hit, 'historical'), verification: 'stale', proof: null }] });
+  await savedPlanReply(archive, savedPlanPage(1, [row], [{ ...action, status: 'Completed' }]));
+  assert.match(archive.visibleText(), /Historical reference.*Revision 1.*Stale or unavailable/s);
+  assert.match(archive.visibleText(), /Investigator marked completed/);
+  assert.doesNotMatch(archive.visibleText(), /Record P-204 vibration/);
+  assert.equal(archive.action('Add saved conclusion'), undefined);
+  assert.equal(archive.action('Change action status'), undefined);
+});
+
+function savedSuggestionRow(category = 'finding', id = '8'.repeat(32), changes = {}) {
+  return { id, version: 1, category, text: 'Review the cited passage as a candidate.',
+    clarification: null, context: null, uncertainty: 'tentative', review: 'unreviewed', review_note: '',
+    reviewed_at: null, action_id: null, conclusion_id: null, evidence: [], ...changes };
+}
+
+function savedSuggestionBatch(association, version, suggestions, changes = {}) {
+  return { id: '9'.repeat(32), provider: 'ollama', model: model.replace('ollama/', ''), selection: model,
+    state: 'completed', current_version: version, created_at: '2026-12-12T00:00:00+00:00',
+    evidence: [association], suggestions, ...changes };
+}
+
+async function savedSuggestionReloads(view, version, evidence, analyses, conclusions = [], actions = []) {
+  view.visibleText();
+  const find = (group, suffix = '') => view.calls.findLast(call =>
+    call.url.endsWith('/' + group + '?expected_version=' + version + suffix));
+  find('evidence')?.resolve({ version, items: evidence });
+  find('plan')?.resolve(savedPlanPage(version, conclusions, actions));
+  const history = find('suggestions', '&offset=0');
+  assert.ok(history, 'a saved suggestion history request is pending');
+  history.resolve({ investigation_id: savedId, version, analyses, next_offset: null });
+  await tick();
+}
+
+test('L42.2 saved analysis is explicit and a reviewed finding requires investigator wording and confirmation for adoption', async t => {
+  const view = mount(t);
+  view.props.model = model;
+  view.props.session = { initial: persistedInvestigation(), onPersisted() {}, onDirty() {} };
+  const current = savedAssociation(hit, 'current');
+  const historical = savedAssociation(secondHit, 'historical', 'b'.repeat(32));
+  await loadSavedEvidence(view, [current, historical]);
+  view.go('Conclusion and Actions');
+  await savedPlanReply(view, savedPlanPage(1));
+  const panel = view.visibleText();
+  assert.match(panel, /Collect and verify current evidence|manual\.pdf/);
+  assert.doesNotMatch(panel, /specification\.pdf/);
+  assert.ok(view.calls.every(call => call.options.method !== 'POST'));
+  assert.equal(view.action('Analyze saved evidence with local AI').disabled, true);
+  view.enter('manual.pdf · Revision 1', true);
+  view.action('Analyze saved evidence with local AI').onClick();
+  const analysis = view.calls.at(-1), request = JSON.parse(analysis.options.body);
+  assert.match(analysis.url, /\/suggestions\/analyze$/);
+  assert.equal(request.model, model);
+  assert.deepEqual(request.current, [{ id: current.id, version: 1 }]);
+  assert.doesNotMatch(analysis.options.body, /excerpt|locator|problem|historical/);
+  assert.match(view.visibleText(), /Analyzing with local Ollama/);
+  const row = savedSuggestionRow('finding', undefined, { evidence: [{ id: current.id, version: 1, role: 'current' }] });
+  analysis.resolve({ investigation_id: savedId, version: 2, request_id: request.request_id, model, analysis_id: '9'.repeat(32) });
+  await tick();
+  await savedSuggestionReloads(view, 2, [current, historical], [savedSuggestionBatch(current, 2, [row])]);
+  assert.match(view.visibleText(), /Saved local AI suggestions/);
+  assert.match(view.visibleText(), /Supported finding candidate.*Current evidence reference/s);
+  assert.equal(view.action('Adapt as conclusion'), undefined);
+  view.action('Review AI suggestion').onClick();
+  view.enter('AI suggestion decision', 'accepted');
+  assert.equal(view.action('Save AI suggestion review').disabled, true);
+  view.enter('Acknowledge the limitations', true);
+  view.action('Save AI suggestion review').onClick();
+  assert.deepEqual(JSON.parse(view.calls.at(-1).options.body), {
+    expected_version: 2, model, expected_suggestion_version: 1, review: 'accepted', note: '', acknowledge_limitations: true,
+  });
+  view.calls.at(-1).resolve({ investigation_id: savedId, version: 3, suggestion_id: row.id, suggestion_version: 2, plan_record: null });
+  await tick();
+  await savedSuggestionReloads(view, 3, [current], [savedSuggestionBatch(current, 3, [{ ...row, version: 2, review: 'accepted' }])]);
+  assert.doesNotMatch(view.visibleText(), /Created Unreviewed conclusion/);
+  view.action('Adapt as conclusion').onClick();
+  view.enter('Investigator wording', 'The registered log documents a relevant observation.');
+  assert.equal(view.action('Create new investigator record').disabled, true);
+  view.enter('Confirm creation of a new investigator record', true);
+  view.action('Create new investigator record').onClick();
+  const adopt = view.calls.at(-1);
+  assert.match(adopt.url, /adopt-conclusion$/);
+  assert.deepEqual(JSON.parse(adopt.options.body), {
+    expected_version: 3, model, expected_suggestion_version: 2, confirmed: true,
+    description: 'The registered log documents a relevant observation.', context: '', resolution: '',
+  });
+  const created = savedPlanConclusion({ content: { ...savedPlanConclusion().content,
+    description: 'The registered log documents a relevant observation.' } });
+  adopt.resolve({ investigation_id: savedId, version: 4, suggestion_id: row.id, suggestion_version: 3,
+    plan_record: { id: created.id, record_version: 1 } });
+  await tick();
+  await savedSuggestionReloads(view, 4, [current],
+    [savedSuggestionBatch(current, 4, [{ ...row, version: 3, review: 'accepted', conclusion_id: created.id }])], [created]);
+  assert.match(view.visibleText(), /Adopted · Conclusion.*Created Unreviewed conclusion|Created Unreviewed conclusion.*Adopted · Conclusion/s);
+  assert.match(view.visibleText(), /The registered log documents a relevant observation\.Unreviewed/);
+});
+
+test('L42.2 obsolete model or account scope aborts analysis and historical rows cannot be reviewed', async t => {
+  const view = mount(t);
+  view.props.model = model;
+  view.props.session = { initial: persistedInvestigation(), onPersisted() {}, onDirty() {} };
+  const current = savedAssociation(hit, 'current');
+  await loadSavedEvidence(view, [current]);
+  view.go('Conclusion and Actions');
+  await savedPlanReply(view, savedPlanPage(1));
+  view.enter('manual.pdf · Revision 1', true);
+  view.action('Analyze saved evidence with local AI').onClick();
+  const pending = view.calls.at(-1);
+  view.props.model = 'ollama/changed';
+  view.visibleText();
+  assert.equal(pending.options.signal.aborted, true);
+  pending.resolve({ investigation_id: savedId, version: 2, request_id: JSON.parse(pending.options.body).request_id,
+    model, analysis_id: '9'.repeat(32) });
+  await tick();
+  assert.doesNotMatch(view.visibleText(), /Saved local AI suggestions/);
+  view.props.checking = true;
+  view.action('Load saved suggestion history').onClick();
+  const row = savedSuggestionRow('finding', undefined, { review: 'accepted', evidence: [{ id: current.id, version: 1, role: 'current' }] });
+  await savedSuggestionReloads(view, 1, [{ ...current, verification: 'stale', proof: null }],
+    [savedSuggestionBatch(current, 1, [row], { state: 'superseded' }),
+      savedSuggestionBatch(current, 1, [row], { id: '7'.repeat(32), state: 'invalidated' })]);
+  const text = view.visibleText();
+  assert.match(text, /Superseded by another analysis.*Invalidated/s);
+  assert.match(text, /Exact association version unavailable or unconfirmed/);
+  assert.match(text, /Historical review/);
+  assert.equal(view.action('Review AI suggestion'), undefined);
+  view.action('Reload saved suggestion history').onClick();
+  view.visibleText();
+  const latest = view.calls.at(-1);
+  view.unmount();
+  assert.equal(latest.options.signal.aborted, true);
+});
+
+test('L42.2 saved rejection, clarification, conflict drafts, and action adoption stay separate', async t => {
+  const view = mount(t);
+  view.props.model = model;
+  view.props.session = { initial: persistedInvestigation(), onPersisted() {}, onDirty() {} };
+  const current = savedAssociation(hit, 'current');
+  await loadSavedEvidence(view, [current]);
+  view.go('Conclusion and Actions');
+  await savedPlanReply(view, savedPlanPage(1));
+  view.action('Load saved suggestion history').onClick();
+  const row = savedSuggestionRow('action');
+  await savedSuggestionReloads(view, 1, [current], [savedSuggestionBatch(current, 1, [row])]);
+  assert.ok(view.action('Review AI suggestion'), view.visibleText());
+  view.action('Review AI suggestion').onClick();
+  view.enter('AI suggestion decision', 'needs_clarification');
+  assert.equal(view.action('Save AI suggestion review').disabled, true);
+  view.enter('Review note', 'Clarify which period to review.');
+  view.action('Save AI suggestion review').onClick();
+  view.calls.at(-1).reject(new view.ApiError(409, 'SUGGESTION_VERSION_CONFLICT'));
+  await tick();
+  assert.match(view.visibleText(), /Conflict/);
+  assert.equal(view.controls('Review note')[0].props.value, 'Clarify which period to review.');
+  view.action('Discard suggestion draft').onClick();
+  view.action('Reload saved suggestion history').onClick();
+  const rejected = { ...row, version: 2, review: 'rejected' };
+  const accepted = { ...row, id: '6'.repeat(32), version: 2, review: 'accepted' };
+  await savedSuggestionReloads(view, 1, [current], [savedSuggestionBatch(current, 1, [rejected, accepted])]);
+  assert.match(view.visibleText(), /Rejected/);
+  view.action('Adapt as action').onClick();
+  view.enter('Investigator wording', 'Request the inspection register.');
+  view.enter('Action rationale', 'Compare the record dates.');
+  view.enter('Responsible role', 'Records reviewer');
+  view.enter('Confirm creation of a new investigator record', true);
+  view.action('Create new investigator record').onClick();
+  const adoption = view.calls.at(-1);
+  assert.match(adoption.url, /adopt-action$/);
+  assert.doesNotMatch(adoption.options.body, /status|review.*accepted/);
+  const id = '5'.repeat(32);
+  adoption.resolve({ investigation_id: savedId, version: 2, suggestion_id: accepted.id, suggestion_version: 3,
+    plan_record: { id, record_version: 1 } });
+  await tick();
+  const action = { id, version: 1, status: 'Proposed', review: 'unreviewed', review_note: '', relationship: 'unlinked',
+    conclusion_id: null, content: JSON.parse(adoption.options.body).content };
+  await savedSuggestionReloads(view, 2, [current],
+    [savedSuggestionBatch(current, 2, [rejected, { ...accepted, version: 3, action_id: id }])], [], [action]);
+  assert.match(view.visibleText(), /Proposed · Unreviewed/);
+});
+
+test('L42.2 failed or mismatched analysis responses never create a current suggestion', async t => {
+  const view = mount(t);
+  view.props.model = model;
+  view.props.session = { initial: persistedInvestigation(), onPersisted() {}, onDirty() {} };
+  const current = savedAssociation(hit, 'current');
+  await loadSavedEvidence(view, [current]);
+  view.go('Conclusion and Actions');
+  await savedPlanReply(view, savedPlanPage(1));
+  view.enter('manual.pdf · Revision 1', true);
+  view.action('Analyze saved evidence with local AI').onClick();
+  view.calls.at(-1).reject(new view.ApiError(504, 'MODEL_TIMEOUT'));
+  await tick();
+  await savedSuggestionReloads(view, 1, [current], [savedSuggestionBatch(current, 1, [], { state: 'failed' })]);
+  assert.match(view.visibleText(), /The local model timed out.*Analysis failed/s);
+  assert.equal(view.action('Review AI suggestion'), undefined);
+  view.action('Analyze saved evidence with local AI').onClick();
+  view.calls.at(-1).resolve({ investigation_id: '2'.repeat(32), version: 2, request_id: '3'.repeat(32), model,
+    analysis_id: '9'.repeat(32) });
+  await tick();
+  await savedSuggestionReloads(view, 1, [current], []);
+  assert.doesNotMatch(view.visibleText(), /Saved local AI suggestions|Current analysis/);
+  assert.match(view.visibleText(), /could not confirm/);
+});
+
+test('L42.2 archived investigations can load suggestion history without exposing mutating controls', async t => {
+  const view = mount(t);
+  view.props.model = model;
+  view.props.session = { initial: persistedInvestigation({ lifecycle: 'archived' }), onPersisted() {}, onDirty() {} };
+  await loadSavedEvidence(view);
+  view.go('Conclusion and Actions');
+  await savedPlanReply(view, savedPlanPage(1));
+  assert.equal(view.disabledByFieldset('Load saved suggestion history'), false);
+  assert.equal(view.disabledByFieldset('Analyze saved evidence with local AI'), true);
+  view.action('Load saved suggestion history').onClick();
+  const association = savedAssociation(hit, 'current');
+  await savedSuggestionReloads(view, 1, [], [savedSuggestionBatch(association, 1, [savedSuggestionRow()], { state: 'invalidated' })]);
+  assert.match(view.visibleText(), /Invalidated/);
+  assert.equal(view.action('Review AI suggestion'), undefined);
+  assert.equal(view.action('Adapt as conclusion'), undefined);
+});
+
+const finalId = '1'.repeat(32);
+const finalSnapshot = '2'.repeat(32);
+const reportChecklistLabels = [
+  'Investigation identity and saved details checked', 'Current evidence identities checked',
+  'Historical references are separately labelled', 'Saved conclusions and their review states checked',
+  'Actions and linked conclusion relationships checked', 'Missing information and limitations disclosed',
+  'Adoption provenance checked and unadopted suggestions excluded', 'Stale or unconfirmed evidence is identified',
+];
+
+function savedFinalFixture(changes = {}) {
+  const current = savedAssociation(hit, 'current');
+  const historical = savedAssociation(secondHit, 'historical', 'b'.repeat(32), { verification: 'stale', proof: null });
+  const evidence = [current, historical].map(({ proof, ...item }) => item);
+  const conclusion = savedPlanConclusion({ evidence: [evidence[0]] });
+  return { id: finalId, revision: 1, version: 1, snapshot_id: finalSnapshot, investigation_version: 1,
+    current_investigation_version: 1, investigation_id: savedId, state: 'generated', currentness: 'current', current: true,
+    generated_at: '2026-12-12T00:00:00+00:00', reviewed_at: null, checklist: null, review_note: null,
+    input: { content: persistedInvestigation().content, lifecycle: 'draft', evidence },
+    content: { schema_version: 1, conclusions: [conclusion], actions: [{ id: 'd'.repeat(32), version: 3,
+      conclusion_id: conclusion.id, relationship: 'changed', review: 'reviewed', status: 'Completed',
+      content: { description: 'Request dated logs', priority: 'High', role: 'Investigator' } }],
+      adoption: [{ id: 'e'.repeat(32), analysis_id: 'f'.repeat(32), conclusion_id: conclusion.id,
+        model: 'qwen-test', provider: 'ollama', adopted_at: '2026-12-12T00:00:00+00:00', model_digest: 'f'.repeat(64),
+        actor: 'synthetic-owner' }],
+      limitations: ['Timeline events and equipment-template field values are unavailable in the saved investigation.'] },
+    ...changes };
+}
+
+async function savedFinalHistory(view, version, reports, current_id = reports[0]?.current ? reports[0].id : null) {
+  view.visibleText();
+  const pending = view.calls.findLast(call => call.url.endsWith('/reports?expected_version=' + version));
+  assert.ok(pending, 'history request exists');
+  pending.resolve({ investigation_id: savedId, version, current_id, items: reports, next_before: null });
+  await tick();
+  view.visibleText();
+}
+
+async function savedFinalDetail(view, version, report) {
+  view.visibleText();
+  const pending = view.calls.findLast(call => call.url.endsWith('/reports/' + report.id + '?expected_version=' + version));
+  assert.ok(pending, 'report detail request exists');
+  pending.resolve(report);
+  await tick();
+}
+
+test('L43 saved final report displays role-specific evidence, plan status, and recorded checklist acknowledgement', async t => {
+  const view = mount(t);
+  view.props.session = { initial: persistedInvestigation(), onPersisted() {}, onDirty() {} };
+  await loadSavedEvidence(view);
+  assert.ok(view.calls.every(call => !call.url.includes('/reports')));
+  view.go('Report');
+  await savedFinalHistory(view, 1, []);
+  const report = savedFinalFixture();
+  view.action('Generate final report').onClick();
+  const generate = view.calls.at(-1);
+  assert.match(generate.url, /\/local-investigations\/[^/]+\/reports$/);
+  assert.deepEqual(JSON.parse(generate.options.body), { expected_version: 1 });
+  generate.resolve(report);
+  await tick();
+  await savedFinalHistory(view, 1, [report]);
+  await savedFinalDetail(view, 1, report);
+  assert.match(view.visibleText(), /Current evidence register.*Verified at generation.*Historical evidence references.*Stale or unavailable at generation/s);
+  assert.match(view.visibleText(), /Request dated logs.*Investigator marked completed.*Relationship changed/s);
+  assert.match(view.visibleText(), /AI adoption provenance.*qwen-test.*Timeline events and equipment-template field values/s);
+  assert.doesNotMatch(view.visibleText(), /Record P-204 vibration/);
+  assert.equal(view.action('Acknowledge final report').disabled, true);
+  for (const label of reportChecklistLabels) view.enter(label, true);
+  const before = view.calls.length;
+  view.go('Overview');
+  view.go('Report');
+  assert.equal(view.calls.length, before);
+  assert.equal(view.action('Acknowledge final report').disabled, false);
+  view.action('Acknowledge final report').onClick();
+  const review = view.calls.at(-1);
+  assert.match(review.url, /\/reports\/[^/]+\/review$/);
+  const body = JSON.parse(review.options.body);
+  assert.equal(body.expected_version, 1);
+  assert.equal(body.expected_report_version, 1);
+  assert.equal(body.decision, 'acknowledged');
+  assert.equal(Object.values(body.checklist).filter(Boolean).length, 8);
+  const decided = { ...report, version: 2, state: 'acknowledged', checklist: body.checklist, reviewed_version: 1,
+    reviewed_at: '2026-12-12T00:10:00+00:00', reviewed_by: 'synthetic-owner' };
+  review.resolve(decided);
+  await tick();
+  await savedFinalHistory(view, 1, [decided]);
+  await savedFinalDetail(view, 1, decided);
+  assert.match(view.visibleText(), /Recorded reviewAcknowledged · Reviewer synthetic-owner/);
+  assert.equal(view.action('Acknowledge final report'), undefined);
+});
+
+test('L43 rejected reports retain notes and regeneration starts with an empty independent checklist', async t => {
+  const view = mount(t);
+  view.props.session = { initial: persistedInvestigation(), onPersisted() {}, onDirty() {} };
+  await loadSavedEvidence(view);
+  view.go('Report');
+  const first = savedFinalFixture();
+  await savedFinalHistory(view, 1, [first]);
+  await savedFinalDetail(view, 1, first);
+  assert.equal(view.action('Reject final report').disabled, true);
+  view.enter('Review note', 'Clarify the recorded scope.');
+  view.action('Reject final report').onClick();
+  assert.equal(JSON.parse(view.calls.at(-1).options.body).decision, 'rejected');
+  const rejected = { ...first, version: 2, state: 'rejected', reviewed_version: 1, review_note: 'Clarify the recorded scope.',
+    reviewed_at: '2026-12-12T00:05:00+00:00', reviewed_by: 'synthetic-owner', checklist: {} };
+  view.calls.at(-1).resolve(rejected);
+  await tick();
+  await savedFinalHistory(view, 1, [rejected]);
+  await savedFinalDetail(view, 1, rejected);
+  assert.match(view.visibleText(), /Rejected · Regenerate before review.*Clarify the recorded scope/s);
+  assert.equal(view.action('Acknowledge final report'), undefined);
+  view.action('Regenerate final report').onClick();
+  const second = savedFinalFixture({ id: '3'.repeat(32), revision: 2, snapshot_id: '4'.repeat(32) });
+  view.calls.at(-1).resolve(second);
+  await tick();
+  await savedFinalHistory(view, 1, [second, { ...rejected, current: false, currentness: 'superseded' }]);
+  await savedFinalDetail(view, 1, second);
+  assert.match(view.visibleText(), /Report revision 2/);
+  assert.equal(view.action('Acknowledge final report').disabled, true);
+  assert.equal(view.controls(reportChecklistLabels[0], true)[0].props.checked, false);
+});
+
+test('L43 version conflicts retain unsaved review and stale reports cannot be acknowledged', async t => {
+  const view = mount(t);
+  view.props.session = { initial: persistedInvestigation(), onPersisted() {}, onDirty() {} };
+  await loadSavedEvidence(view);
+  view.go('Report');
+  const first = savedFinalFixture();
+  await savedFinalHistory(view, 1, [first]);
+  await savedFinalDetail(view, 1, first);
+  view.enter('Review note', 'Unsaved report correction.');
+  view.action('Reject final report').onClick();
+  view.calls.at(-1).reject(new view.ApiError(409, 'REPORT_NOT_CURRENT'));
+  await tick();
+  assert.match(view.visibleText(), /Reload before retrying.*Unsaved report correction/s);
+  view.action('Reload investigation for report review').onClick();
+  view.calls.at(-1).resolve(persistedInvestigation({ version: 2 }));
+  await tick();
+  const stale = { ...first, current: false, currentness: 'stale', current_investigation_version: 2 };
+  await savedFinalHistory(view, 2, [stale], null);
+  await savedFinalDetail(view, 2, stale);
+  assert.match(view.visibleText(), /Stale · Investigation has changed.*Unsaved report correction/s);
+  assert.equal(view.action('Acknowledge final report'), undefined);
+  assert.equal(view.action('Reject final report'), undefined);
+  view.action('Reload report history').onClick();
+  view.visibleText();
+  const pending = view.calls.findLast(call => call.url.endsWith('/reports?expected_version=2'));
+  view.unmount();
+  assert.equal(pending.options.signal.aborted, true);
+});
+
+for (const lifecycle of ['draft', 'active', 'completed']) {
+  test(`L43.1 ${lifecycle} saved investigations allow final report generation and review`, async t => {
+    const view = mount(t);
+    view.props.session = { initial: persistedInvestigation({ lifecycle }), onPersisted() {}, onDirty() {} };
+    await loadSavedEvidence(view);
+    if (lifecycle === 'completed') assert.equal(view.action('Save investigation changes'), undefined);
+
+    view.go('Report');
+    await savedFinalHistory(view, 1, []);
+    assert.equal(view.action('Generate final report').disabled, false);
+    view.action('Generate final report').onClick();
+    const generate = view.calls.at(-1);
+    assert.equal(generate.options.method, 'POST');
+    assert.match(generate.url, /\/reports$/);
+    assert.deepEqual(JSON.parse(generate.options.body), { expected_version: 1 });
+
+    const fixture = savedFinalFixture();
+    const report = { ...fixture, input: { ...fixture.input, lifecycle } };
+    generate.resolve(report);
+    await tick();
+    await savedFinalHistory(view, 1, [report]);
+    await savedFinalDetail(view, 1, report);
+    for (const label of reportChecklistLabels) view.enter(label, true);
+    view.enter('Review note', 'Review note for the current revision.');
+    assert.equal(view.action('Acknowledge final report').disabled, false);
+    assert.equal(view.action('Reject final report').disabled, false);
+    assert.equal(view.disabledByFieldset('Acknowledge final report'), false);
+  });
+}
+
+test('L43.1 busy investigation persistence blocks report mutations until reload completes', async t => {
+  const view = mount(t);
+  const initial = persistedInvestigation({ lifecycle: 'completed' });
+  view.props.session = { initial, onPersisted() {}, onDirty() {} };
+  await loadSavedEvidence(view);
+  view.go('Report');
+  const fixture = savedFinalFixture();
+  const report = { ...fixture, input: { ...fixture.input, lifecycle: initial.lifecycle } };
+  await savedFinalHistory(view, 1, [report]);
+  await savedFinalDetail(view, 1, report);
+  for (const label of reportChecklistLabels) view.enter(label, true);
+  view.enter('Review note', 'Keep this note during reload.');
+  assert.equal(view.action('Acknowledge final report').disabled, false);
+
+  view.action('Reload server version').onClick();
+  const reload = view.calls.at(-1);
+  assert.match(reload.url, /\/local-investigations\/[^/]+$/);
+  assert.equal(reload.options.method, 'GET');
+  assert.equal(view.action('Regenerate final report'), undefined);
+  assert.equal(view.action('Acknowledge final report'), undefined);
+  assert.equal(view.action('Reject final report'), undefined);
+  assert.match(view.visibleText(), /Keep this note during reload/);
+
+  reload.resolve(initial);
+  await tick();
+  assert.equal(view.action('Regenerate final report').disabled, false);
+  assert.equal(view.action('Acknowledge final report').disabled, false);
+  assert.equal(view.action('Reject final report').disabled, false);
+});
+
+test('L43 archived reports remain inspectable and disposable reports stay separate', async t => {
+  const archive = mount(t);
+  archive.props.session = { initial: persistedInvestigation({ version: 2, lifecycle: 'archived' }), onPersisted() {}, onDirty() {} };
+  await loadSavedEvidence(archive, [], 2);
+  archive.go('Report');
+  const report = savedFinalFixture({ current: false, currentness: 'stale', current_investigation_version: 2 });
+  await savedFinalHistory(archive, 2, [report], null);
+  await savedFinalDetail(archive, 2, report);
+  assert.match(archive.visibleText(), /history is available for inspection.*Report revision 1/s);
+  assert.equal(archive.disabledByFieldset('Reload report history'), false);
+  assert.equal(archive.action('Generate final report'), undefined);
+  assert.equal(archive.action('Regenerate final report'), undefined);
+  assert.equal(archive.action('Acknowledge final report'), undefined);
+  assert.equal(archive.action('Reject final report'), undefined);
+
+  const disposable = mount(t);
+  disposable.create();
+  disposable.go('Report');
+  assert.ok(disposable.action('Generate investigation report'));
+  assert.equal(disposable.action('Reload report history'), undefined);
+  assert.ok(disposable.calls.every(call => !call.url.includes('/reports')));
+});
+
+test('L44.1 library loads owner counts, filters and pages, opens a work area, and resumes without remounting', async t => {
+  const previousWindow = global.window;
+  global.window = {
+    location: { href: 'http://127.0.0.1:8000/' }, history: { replaceState() {} },
+    addEventListener() {}, removeEventListener() {}, confirm: () => false,
+  };
+  t.after(() => { global.window = previousWindow; });
+  const view = mount(t, { savedLibrary: true });
+  assert.match(view.libraryText(), /Saved investigations/);
+  assert.match(view.calls[0].url, /limit=20&offset=0/);
+  const counts = { draft: 0, active: 4, completed: 0, archived: 1 };
+  const row = { id: savedId, title: 'Pump P-204', lifecycle: 'archived', version: 2,
+    equipment: 'P-204', area: 'Bay North', problem: 'Reported vibration',
+    progress: { missing_information: true, evidence: 2, evidence_attention: 1, conclusions: 1, conclusion_attention: 1,
+      actions: 1, action_attention: 1, actions_completed: 0, suggestions: 1, suggestion_attention: 1, report: 'stale' } };
+  view.calls[0].resolve({ items: [row], lifecycle_counts: counts, next_offset: 20 });
+  await tick();
+  assert.match(view.libraryText(), /Total5.*Active4.*Archived1/s);
+  assert.match(view.libraryText(), /Missing information recorded.*Evidence · 2 saved · 1 require attention.*Stale · Regenerate/s);
+  view.action('Next page').onClick();
+  assert.match(view.calls.at(-1).url, /offset=20/);
+  view.calls.at(-1).resolve({ items: [], lifecycle_counts: counts, next_offset: null });
+  await tick();
+  view.enter('Search investigations', 'Bay North');
+  view.enter('Lifecycle', 'archived');
+  view.submitLibraryFilters();
+  assert.match(view.calls.at(-1).url, /offset=0&lifecycle=archived&q=Bay\+North/);
+  view.calls.at(-1).resolve({ items: [], lifecycle_counts: counts, next_offset: null });
+  await tick();
+  assert.match(view.libraryText(), /No saved investigations match/);
+  view.submitLibraryFilters();
+  view.calls.at(-1).resolve({ items: [row], lifecycle_counts: counts, next_offset: null });
+  await tick();
+  view.action('Report for Pump P-204').onClick();
+  assert.match(view.calls.at(-1).url, new RegExp(savedId + '$'));
+  view.calls.at(-1).resolve(persistedInvestigation({ lifecycle: 'archived', version: 2 }));
+  await tick();
+  const before = view.savedSession();
+  assert.equal(before.session.initialArea, 'report');
+  before.session.onDirty(true);
+  view.action('List saved investigations').onClick();
+  view.calls.at(-1).resolve({ items: [row], lifecycle_counts: counts, next_offset: null });
+  await tick();
+  view.action('Resume Persisted pump').onClick();
+  assert.equal(view.savedSession().key, before.key);
+  assert.equal(view.savedSession().session.initial.id, savedId);
+});
+
+test('L44.1 library handles a failed load, starts a saved draft workspace, and aborts on teardown', async t => {
+  const previousWindow = global.window;
+  global.window = { location: { href: 'http://127.0.0.1:8000/' }, history: { replaceState() {} },
+    addEventListener() {}, removeEventListener() {} };
+  t.after(() => { global.window = previousWindow; });
+  const view = mount(t, { savedLibrary: true });
+  view.libraryText();
+  view.calls.at(-1).reject(new view.ApiError(403, 'AUTH'));
+  await tick();
+  assert.match(view.libraryText(), /Unauthorized/);
+  view.action('New investigation workspace').onClick();
+  assert.equal(view.savedSession().session.initial, undefined);
+  assert.equal(view.savedSession().session.initialArea, 'equipment');
+  assert.ok(view.calls.every(call => call.options.method === undefined));
+  view.action('List saved investigations').onClick();
+  const pending = view.calls.at(-1);
+  view.unmount();
+  assert.ok(pending.options.signal.aborted);
+});
+
+test('L44.2 a lost save response preserves the draft and checks the server without repeating the write', async t => {
+  const view = mount(t);
+  view.props.session = { initial: persistedInvestigation(), onPersisted() {}, onDirty() {} };
+  await loadSavedEvidence(view);
+  view.enter('Reported problem', 'Updated problem stored on the server');
+  const save = view.action('Save investigation changes');
+  save.onClick();
+  save.onClick();
+  assert.equal(view.calls.filter(call => call.options.method === 'PUT').length, 1);
+  const pending = view.calls.at(-1);
+  pending.reject(new TypeError('connection lost'));
+  await tick();
+  assert.match(view.text(), /Save outcome unknown/);
+  assert.equal(view.controls('Reported problem')[0].props.value, 'Updated problem stored on the server');
+  assert.equal(view.action('Save investigation changes').disabled, true);
+  view.action('Check server version and keep draft').onClick();
+  const check = view.calls.at(-1);
+  assert.equal(check.options.method, 'GET');
+  check.resolve(persistedInvestigation({ version: 2,
+    content: { ...persistedInvestigation().content, problem: 'Updated problem stored on the server' } }));
+  await tick();
+  assert.match(view.text(), /Version 2.*Server version checked/s);
+  assert.equal(view.action('Save investigation changes').disabled, true);
+  assert.equal(view.calls.filter(call => call.options.method === 'PUT').length, 1);
+});
+
+test('L44.2 a lost create response blocks a duplicate and keeps the unsaved draft', async t => {
+  const view = mount(t);
+  view.props.session = { onPersisted() {}, onDirty() {} };
+  view.enter('Investigation title', 'Draft before response loss');
+  view.enter('Reported problem', 'Vibration');
+  view.action('Create saved investigation').onClick();
+  view.calls.at(-1).reject(new view.ApiError(503, 'INVESTIGATION_UNAVAILABLE'));
+  await tick();
+  assert.match(view.text(), /Creation outcome unknown.*investigation library/s);
+  assert.equal(view.controls('Investigation title')[0].props.value, 'Draft before response loss');
+  assert.equal(view.action('Create saved investigation').disabled, true);
+  view.action('Create saved investigation').onClick();
+  assert.equal(view.calls.filter(call => call.options.method === 'POST').length, 1);
+});
+
+test('L44.2 invalid and inaccessible links can recover through the owner library', async t => {
+  const previousWindow = global.window;
+  global.window = { location: { href: 'http://127.0.0.1:8000/?investigation=invalid' },
+    history: { replaceState() {} }, addEventListener() {}, removeEventListener() {}, confirm: () => true };
+  t.after(() => { global.window = previousWindow; });
+  const view = mount(t, { savedLibrary: true });
+  view.libraryText();
+  assert.match(view.libraryText(), /Investigation not found/);
+  assert.equal(view.calls.length, 0);
+  const otherId = 'a'.repeat(32);
+  const rows = [{ id: savedId, title: 'Persisted pump', lifecycle: 'draft', version: 1 },
+    { id: otherId, title: 'Other pump', lifecycle: 'draft', version: 1 }];
+  view.action('List saved investigations').onClick();
+  view.calls.at(-1).resolve({ items: rows, next_offset: null });
+  await tick();
+  view.action('Other pump').onClick();
+  view.calls.at(-1).reject(new view.ApiError(404, 'NOT_FOUND'));
+  await tick();
+  assert.match(view.libraryText(), /Investigation not found/);
+  assert.equal(view.savedSession().session.initial, undefined);
+  view.action('Persisted pump').onClick();
+  view.calls.at(-1).resolve(persistedInvestigation());
+  await tick();
+  const first = view.savedSession();
+  view.action('List saved investigations').onClick();
+  view.calls.at(-1).resolve({ items: rows, next_offset: null });
+  await tick();
+  view.action('Other pump').onClick();
+  view.calls.at(-1).resolve(persistedInvestigation({ id: otherId, version: 2 }));
+  await tick();
+  assert.equal(view.savedSession().session.initial.id, otherId);
+  assert.notEqual(view.savedSession().key, first.key);
+});
+
+test('L44.2 lost report generation response requires history reconciliation before another submission', async t => {
+  const view = mount(t);
+  view.props.session = { initial: persistedInvestigation(), onPersisted() {}, onDirty() {} };
+  await loadSavedEvidence(view);
+  view.go('Report');
+  await savedFinalHistory(view, 1, []);
+  view.action('Generate final report').onClick();
+  view.calls.at(-1).reject(new TypeError('response lost'));
+  await tick();
+  assert.equal(view.action('Generate final report').disabled, true);
+  view.action('Generate final report').onClick();
+  view.action('Reload report history').onClick();
+  const report = savedFinalFixture();
+  await savedFinalHistory(view, 1, [report]);
+  await savedFinalDetail(view, 1, report);
+  assert.match(view.visibleText(), /Report revision 1/);
+  assert.equal(view.calls.filter(call => call.options.method === 'POST').length, 1);
+});
+
+test('L44.2 uncertain evidence attachment refreshes the authoritative association without replay', async t => {
+  const view = mount(t);
+  view.props.session = { initial: persistedInvestigation(), onPersisted() {}, onDirty() {} };
+  await loadSavedEvidence(view);
+  view.go('Evidence');
+  view.enter('Search terms', 'vibration');
+  view.action('Search passages').onClick();
+  view.calls.at(-1).resolve({ items: [hit] });
+  await tick();
+  assert.equal(view.calls.some(call => call.url.endsWith('/evidence') && call.options.method === 'POST'), false);
+  view.action('Add passage').onClick();
+  const selected = JSON.parse(view.calls.at(-1).options.body);
+  assert.equal(selected.expected_version, 1);
+  assert.equal(selected.role, 'current');
+  assert.deepEqual(selected.reference, hit.reference);
+  view.calls.at(-1).reject(new TypeError('response lost'));
+  await tick();
+  assert.equal(view.action('Add passage').disabled, true);
+  const association = savedAssociation(hit, 'current');
+  view.action('Reload server version').onClick();
+  view.calls.at(-1).resolve(persistedInvestigation({ version: 2 }));
+  await tick();
+  await loadSavedEvidence(view, [association], 2);
+  assert.match(view.visibleText(), /Saved current evidence.*Verified at last check/s);
+  assert.equal(view.calls.filter(call => call.url.endsWith('/evidence') && call.options.method === 'POST').length, 1);
 });

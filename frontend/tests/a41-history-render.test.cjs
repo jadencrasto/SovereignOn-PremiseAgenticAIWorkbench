@@ -28,7 +28,7 @@ test('L30.1 distinguishes a saved interruption with checkpoints from missing che
   const html = renderRecovery(saved);
   assert.match(html, /Saved turn.*Attempt 2.*Plan revision 4/);
   assert.match(html, /server recorded an interruption/i);
-  assert.match(html, /Completed work: source retrieval/);
+  assert.match(html, /Saved checkpoints: source retrieval/);
   assert.doesNotMatch(html, /No workflow checkpoint|Response completed/);
   assert.match(renderRecovery({ ...saved, localTurn: { ...saved.localTurn, workflow_progress: [] } }), /No workflow checkpoint was reported/);
 });
@@ -268,4 +268,17 @@ test('local document evidence exposes native positions and revision without proj
  assert.match(html, /Register &lt;A&gt;.*cell D4/);
  assert.match(html, /register\.xlsx.*range A4:D4.*revision 2/);
  assert.doesNotMatch(html, /line 99/);
+});
+
+test('local saved tool activity labels retained status and missing separate receipts', () => {
+  const html = renderToStaticMarkup(React.createElement(m.exports.MessageItem, {
+    onBackToActivity() {},
+    message: { id: 'saved', role: 'assistant', content: 'Answer', timestamp: '', activityFromHistory: true,
+      toolEvents: [{ type: 'tool_result', tool: 'calculator', success: true },
+        { type: 'tool_result', tool: 'unit_conversion', success: false, summary: 'unknown private summary' }] },
+  }));
+  assert.match(html, /id="workflow-tools-saved"/);
+  assert.match(html, /Calculator · Completed/);
+  assert.match(html, /Failed.*No separate tool receipt retained/);
+  assert.doesNotMatch(html, /unknown private summary/);
 });

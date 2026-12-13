@@ -10,6 +10,7 @@ import { clearSession, fetchSessions, fetchSession, legacyExportAllowed, localIm
 import { ApiError } from '../../api/client';
 import { loadOwnedHistory, deleteOwnedHistory } from './historyRequests';
 import { WorkflowLibrary } from './WorkflowLibrary';
+import type { LocalHistoryView } from './LocalWorkflowSetup';
 import type { ChatMessage } from '../../types';
 import {
   MessageSquare,
@@ -34,8 +35,9 @@ export interface ChatSession {
   model: string;
 }
 
-export async function loadSession(id: string): Promise<ChatSession> {
-  const record = await fetchSession(id);
+export async function loadSession(id: string, signal?: AbortSignal): Promise<ChatSession> {
+  const record = await fetchSession(id, signal);
+  if (record.session_id !== id) throw new Error('The returned conversation could not be verified.');
   const messages: ChatMessage[] = record.messages.filter(m => m.role !== 'system').map((m, i) => ({
     id: m.id || `${id}-${i}`, role: m.role, content: m.content,
     timestamp: m.created_at ? new Date(m.created_at).toLocaleString() : '',
@@ -76,6 +78,8 @@ interface ChatHistorySidebarProps {
   onRenamed?: (id: string, title: string) => void;
   onDeleted?: () => void;
   refreshKey?: number;
+  workflowView?: boolean;
+  onViewChange?: (view: LocalHistoryView) => void;
   workflows?: Omit<React.ComponentProps<typeof WorkflowLibrary>, 'refreshKey'>;
 }
 
@@ -89,6 +93,8 @@ export const ChatHistorySidebar: React.FC<ChatHistorySidebarProps> = ({
   onRenamed,
   onDeleted,
   refreshKey = 0,
+  workflowView = false,
+  onViewChange,
   workflows,
 }) => {
   const [sessions, setSessions] = useState<ChatSession[]>([]);
@@ -99,14 +105,21 @@ export const ChatHistorySidebar: React.FC<ChatHistorySidebarProps> = ({
   const [deleting, setDeleting] = useState(false);
   const [loading, setLoading] = useState(false);
   const [canExportLegacy, setCanExportLegacy] = useState(false);
-  const [showWorkflows, setShowWorkflows] = useState(false);
+  const showWorkflows = Boolean(workflows && workflowView);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const drawer = useRef<HTMLDivElement>(null);
   const generation = useRef(0);
   const listGeneration = useRef(0);
   const currentSessionRef = useRef(currentSessionId);
   currentSessionRef.current = currentSessionId;
 
   // A background list refresh should not cancel an explicit conversation selection.
-  useEffect(() => () => { generation.current++; }, [isOpen]);
+  useEffect(() => () => { generation.current++; }, [isOpen, showWorkflows]);
+  useEffect(() => {
+    if (isOpen && onViewChange && drawer.current && !drawer.current.contains(document.activeElement)) {
+      heading.current?.focus();
+    }
+  }, [isOpen, onViewChange, showWorkflows]);
   useEffect(() => {
     if (!isOpen || showWorkflows) return;
     const current = ++listGeneration.current;
@@ -263,12 +276,16 @@ export const ChatHistorySidebar: React.FC<ChatHistorySidebarProps> = ({
   if (!isOpen) return null;
 
   return (
-    <div className="absolute inset-y-0 left-0 z-30 w-80 max-w-full lg:w-96 bg-white border-r border-slate-200 flex flex-col shadow-2xl backdrop-blur-xl animate-in slide-in-from-left duration-200 font-sans">
+    <div id="chat-history-drawer" ref={drawer} role="region" aria-labelledby="chat-history-heading" onKeyDown={event => {
+      if (onViewChange && event.key === 'Escape' && !event.defaultPrevented) onClose();
+    }} className="absolute inset-y-0 left-0 z-30 w-80 max-w-full lg:w-96 bg-white border-r border-slate-200 flex flex-col shadow-2xl backdrop-blur-xl animate-in slide-in-from-left duration-200 font-sans">
       {/* Top Header */}
       <div className="p-4 border-b border-slate-200 flex items-center justify-between gap-2 bg-slate-50">
         <div className="flex items-center gap-2">
           <Clock className="w-4 h-4 text-blue-500" />
-          <h2 className="text-sm font-semibold text-slate-800 tracking-tight">Chat History</h2>
+          <h2 id="chat-history-heading" ref={heading} tabIndex={-1} className="text-sm font-semibold text-slate-800 tracking-tight">
+            {showWorkflows ? 'Workflow history' : 'Chat History'}
+          </h2>
           {!showWorkflows && <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-slate-200 text-slate-600 border border-slate-300">
             {sessions.length} sessions
           </span>}
@@ -278,6 +295,7 @@ export const ChatHistorySidebar: React.FC<ChatHistorySidebarProps> = ({
           onClick={onClose}
           className="p-1 text-slate-400 hover:text-slate-700 rounded hover:bg-slate-200 transition-colors"
           title="Close History"
+          aria-label="Close history"
         >
           <ChevronLeft className="w-5 h-5" />
         </button>
@@ -288,20 +306,20 @@ export const ChatHistorySidebar: React.FC<ChatHistorySidebarProps> = ({
         <button
           onClick={() => {
             onNewChat();
-            onClose();
+            if (!onViewChange) onClose();
           }}
           className="w-full py-2.5 px-3.5 bg-blue-500 hover:bg-blue-600 text-white rounded-lg font-medium text-sm flex items-center justify-center gap-2 shadow-sm transition-all"
         >
           <Plus className="w-4 h-4" />
-          <span>New Conversation</span>
+          <span>{workflows ? 'New task' : 'New Conversation'}</span>
         </button>
       </div>
 
-      {workflows && <nav aria-label="History views" className="flex gap-2 border-b border-slate-100 px-3 py-2 text-sm">
-        <button type="button" className="rounded px-2 py-1 aria-pressed:bg-slate-100"
-          aria-pressed={!showWorkflows} onClick={() => setShowWorkflows(false)}>Conversations</button>
-        <button type="button" className="rounded px-2 py-1 aria-pressed:bg-slate-100"
-          aria-pressed={showWorkflows} onClick={() => setShowWorkflows(true)}>Workflows</button>
+      {workflows && onViewChange && <nav aria-label="History views" className="flex gap-2 border-b border-slate-100 px-3 py-2 text-sm">
+        <button type="button" className="rounded px-2 py-1 aria-pressed:bg-slate-100 focus-visible:outline"
+          aria-pressed={!showWorkflows} onClick={() => onViewChange('conversations')}>Conversations</button>
+        <button type="button" className="rounded px-2 py-1 aria-pressed:bg-slate-100 focus-visible:outline"
+          aria-pressed={showWorkflows} onClick={() => onViewChange('workflows')}>Workflows</button>
       </nav>}
       {showWorkflows && workflows ? <WorkflowLibrary {...workflows} refreshKey={refreshKey} /> : <>
       {/* Search Input */}

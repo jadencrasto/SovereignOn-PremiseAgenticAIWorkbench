@@ -81,6 +81,8 @@ type Props = {
   selected: string[];
   onSelection: (ids: string[]) => void;
   reviewTurnId?: string;
+  activityReviewTurnId?: string;
+  onBackToActivity?: () => void;
   reviewDraftId?: string;
   draftTarget?: { id: string; revision: number };
   onDraftTarget?: (target?: { id: string; revision: number }) => void;
@@ -89,7 +91,7 @@ type Props = {
 type Edit = { id: string; revision: number; title: string; summary: string; wording: Record<number, string> };
 
 export function LocalDraftPanel({ sessionId, retention, messages, refreshKey, selected, onSelection,
-  reviewTurnId, reviewDraftId, draftTarget, onDraftTarget }: Props) {
+  reviewTurnId, reviewDraftId, activityReviewTurnId, onBackToActivity, draftTarget, onDraftTarget }: Props) {
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [edit, setEdit] = useState<Edit>();
   const [action, setAction] = useState('');
@@ -219,7 +221,9 @@ export function LocalDraftPanel({ sessionId, retention, messages, refreshKey, se
     }
   }
 
-  const reviewing = (draft: Draft) => reviewDraftId ? draft.id === reviewDraftId :
+  const linkedDraft = (draft: Draft) => Boolean(activityReviewTurnId &&
+    [draft.turn_id, draft.revision_turn_id].includes(activityReviewTurnId));
+  const reviewing = (draft: Draft) => activityReviewTurnId ? linkedDraft(draft) : reviewDraftId ? draft.id === reviewDraftId :
     Boolean(reviewTurnId && [draft.turn_id, draft.revision_turn_id].includes(reviewTurnId));
   if (loadedBase !== base) return null;
   return (
@@ -257,6 +261,14 @@ export function LocalDraftPanel({ sessionId, retention, messages, refreshKey, se
           {selected.length > 0 && <button type="button" className="underline" onClick={() => onSelection([])}>Clear evidence selection</button>}
         </fieldset>}
         {error && <p role="alert" className="text-xs text-red-700">{error}</p>}
+        {activityReviewTurnId && <div className="space-y-1 text-xs">
+          {onBackToActivity && <button type="button" className="text-blue-800 underline focus-visible:outline"
+            onClick={onBackToActivity}>Back to workflow activity</button>}
+          <p role="status">{listState === 'loading' ? 'Checking drafts for this turn…' : listState === 'error'
+            ? 'Draft availability could not be confirmed.' : drafts.some(linkedDraft)
+              ? 'Drafts linked to this turn are marked below. Check revision history for earlier content.'
+              : 'No listed draft is linked to this turn.'}</p>
+        </div>}
         {drafts.map(draft => {
           const editing = edit?.id === draft.id ? edit : undefined;
           const exporting = action === `export:${draft.id}` || draft.exporting;
@@ -264,7 +276,7 @@ export function LocalDraftPanel({ sessionId, retention, messages, refreshKey, se
           return <details key={draft.id} open={reviewing(draft) || undefined}
             className="rounded border border-slate-200 p-2">
             <summary className="cursor-pointer break-words font-medium">
-              {draft.title} · {draft.format.toUpperCase()} · current revision {draft.revision} · {draft.pending_revision ? 'Refinement interrupted' : draftStatus(draft)}
+              {linkedDraft(draft) && 'Linked to selected turn · '}{draft.title} · {draft.format.toUpperCase()} · current revision {draft.revision} · {draft.pending_revision ? 'Refinement interrupted' : draftStatus(draft)}
             </summary>
             {draft.state === 'draft' && !draft.pending_revision && <p className="my-2 text-xs">
               Confirm local review of revision {draft.revision} to request an export.

@@ -15,11 +15,14 @@ from backend.agent.sqlite_transaction import immediate_transaction
 from backend.auth.models import AuthStore
 from backend.config import PROJECT_ROOT
 from backend.local_investigations import initialize_investigations
-from backend.local_investigation_schema import V3_OBJECTS, initialize_evidence
+from backend.local_investigation_schema import (
+    V3_OBJECTS, V4_OBJECTS, V5_OBJECTS, V6_OBJECTS, initialize_evidence, initialize_final_reports,
+    initialize_plan, initialize_suggestions, validate_final_report_layout, validate_plan_layout, validate_suggestion_layout,
+)
 from backend.security.provenance_keystore import ProvenanceKeyRing
 
 _APPLICATION_ID = 0x534C4831
-_SCHEMA_VERSION = 3
+_SCHEMA_VERSION = 6
 _DATABASE = "history.sqlite3"
 _PREFERENCE = "retention.json"
 _LOCK = "history.lock"
@@ -162,7 +165,7 @@ class LocalHistoryStore:
             if existing:
                 version = conn.execute("PRAGMA user_version").fetchone()[0]
                 if (conn.execute("PRAGMA application_id").fetchone()[0] != _APPLICATION_ID
-                        or version not in (1, 2, _SCHEMA_VERSION)
+                        or version not in (1, 2, 3, 4, 5, _SCHEMA_VERSION)
                         or conn.execute("PRAGMA quick_check").fetchall() != [("ok",)]
                         or conn.execute("PRAGMA foreign_key_check").fetchone() is not None):
                     raise RuntimeError("Local history is damaged or has an unsupported schema.")
@@ -173,10 +176,22 @@ class LocalHistoryStore:
                 if version >= 2:
                     expected |= {("table", "local_investigations"), ("index", "idx_local_investigations_owner_updated"),
                                  ("index", "idx_local_investigations_owner_state_updated")}
-                if version == _SCHEMA_VERSION:
+                if version >= 3:
                     expected |= V3_OBJECTS
+                if version >= 4:
+                    expected |= V4_OBJECTS
+                if version >= 5:
+                    expected |= V5_OBJECTS
+                if version == _SCHEMA_VERSION:
+                    expected |= V6_OBJECTS
                 if objects != expected:
                     raise RuntimeError("Local history has an unexpected database layout.")
+                if version >= 4:
+                    validate_plan_layout(conn)
+                if version >= 5:
+                    validate_suggestion_layout(conn)
+                if version == _SCHEMA_VERSION:
+                    validate_final_report_layout(conn)
             if conn.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
                 raise RuntimeError("Local history requires SQLite WAL mode.")
         with self.transaction() as conn:
@@ -197,8 +212,14 @@ class LocalHistoryStore:
                 conn.execute(f"PRAGMA application_id={_APPLICATION_ID}")
             if not existing or version == 1:
                 initialize_investigations(conn)
-            if not existing or version < _SCHEMA_VERSION:
+            if not existing or version < 3:
                 initialize_evidence(conn)
+            if not existing or version < 4:
+                initialize_plan(conn)
+            if not existing or version < 5:
+                initialize_suggestions(conn)
+            if not existing or version < _SCHEMA_VERSION:
+                initialize_final_reports(conn)
                 conn.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
             identity = conn.execute(
                 "SELECT owner_id, proof_id, proof_key FROM local_history_identity WHERE singleton=1"
@@ -250,6 +271,7 @@ class LocalHistoryStore:
                         t.snapshot ->> '$.title' AS title, m.value ->> '$.content' AS objective,
                         m.value ->> '$.local_turn_v1.state' AS state,
                         m.value ->> '$.created_at' AS created_at,
+                        json_type(m.value, '$.local_turn_v1.template') = 'object' AS has_template,
                         CASE
                             WHEN m.key = json_array_length(t.snapshot, '$.messages') - 1
                                 THEN t.snapshot ->> '$.updated_at'
@@ -265,10 +287,11 @@ class LocalHistoryStore:
                     WHERE t.snapshot ->> '$.owner_id' = r.owner_id
                         AND m.value ->> '$.role' = 'user'
                         AND (json_type(m.value, '$.local_turn_v1.workflow_intake') = 'object'
-                          OR json_type(m.value, '$.local_turn_v1.draft_scope') = 'object')
+                          OR json_type(m.value, '$.local_turn_v1.draft_scope') = 'object'
+                          OR json_type(m.value, '$.local_turn_v1.template') = 'object')
                 )
                 SELECT session_id, turn_id, title, substr(objective, 1, 180),
-                    state, created_at, updated_at
+                    state, created_at, updated_at, has_template
                 FROM workflows
                 WHERE (? = '' OR state = ?)
                   AND (instr(lower(objective), ?) > 0 OR instr(lower(coalesce(title, '')), ?) > 0 OR ? = '')

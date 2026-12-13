@@ -22,7 +22,7 @@ class ApiError extends Error {
   }
 }
 
-function fixture(t, request, initial = inventory(pdf)) {
+function fixture(t, request, initial = inventory(pdf), onTemplateInventory) {
   let cursor = 0;
   let focus;
   const hooks = [], pendingEffects = [], cleanups = [];
@@ -67,7 +67,8 @@ function fixture(t, request, initial = inventory(pdf)) {
   mod._compile(ts.transpileModule(fs.readFileSync(filename, 'utf8'), { compilerOptions: {
     module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX,
   } }).outputText, filename);
-  const props = { available: true, active: false, selection: null, onRevision: () => { revisions++; } };
+  const props = { available: true, active: false, selection: null, onTemplateInventory,
+    onRevision: () => { revisions++; } };
   const render = () => { cursor = 0; return mod.exports.LocalKnowledgePanel(props); };
   const commit = () => { render(); pendingEffects.splice(0).forEach(effect => effect()); };
   t.after(() => { cleanups.forEach(cleanup => cleanup?.()); Object.assign(global, original); });
@@ -326,6 +327,29 @@ test('an obsolete list response cannot overwrite a confirmed source update', asy
   assert.doesNotMatch(text(view.render()), /manual\.pdfRevision 2/);
 });
 
+test('focus rechecks eligibility and a late inventory response cannot replace the latest snapshot', async t => {
+  const publications = [];
+  const reads = [];
+  const view = fixture(t, () => new Promise(resolve => reads.push(resolve)), inventory(pdf),
+    rows => publications.push(rows));
+  reads[0](inventory(pdf));
+  await tick();
+  view.focus();
+  assert.equal(publications.at(-1), undefined);
+  reads[1](inventory({ ...pdf }));
+  await tick();
+  assert.deepEqual(publications.at(-1), [pdf]);
+  view.focus();
+  view.focus();
+  assert.equal(view.calls[2].signal.aborted, true);
+  reads[3]({ ...inventory({ ...pdf }), document_formats: [] });
+  await tick();
+  assert.deepEqual(publications.at(-1), []);
+  reads[2](inventory({ ...pdf }));
+  await tick();
+  assert.deepEqual(publications.at(-1), []);
+});
+
 test('an unconfirmed removal cannot be reported as a success', async t => {
   const view = fixture(t, (_, options, get) => options.method ? { removed: false } : get());
   await tick();
@@ -351,4 +375,20 @@ test('an acknowledgement from an aborted mutation cannot replace status for the 
   assert.match(text(view.render()), /manual\.pdfRevision 2/);
   assert.doesNotMatch(text(view.render()), /updated to revision|Reading manual\.pdf/);
   assert.equal(action(view, 'Remove manual.pdf').props.disabled, false);
+});
+
+test('workflow context labels exact selected revisions and only offers supported parsers', async t => {
+  const view = fixture(t, undefined, { ...inventory(pdf, textSource), document_formats: ['pdf'] });
+  await tick();
+  view.props.active = true;
+  view.props.selection = [pdf.source_id];
+  view.props.investigationRetention = 'durable';
+  const tree = view.render();
+  assert.match(text(tree), /Registered source scope for the next task/);
+  assert.match(text(tree), /manual\.pdf \(revision 2\)/);
+  assert.match(text(tree), /image attachments are conversation inputs separate from the corpus/);
+  assert.match(text(tree), /Unavailable parsers · DOCX, XLSX/);
+  assert.equal(nodes(tree).filter(node => node.props.id === 'saved-investigations-entry').length, 1);
+  const input = nodes(tree).find(node => node.type === 'input' && node.props.type === 'file');
+  assert.equal(input.props.accept, '.txt,.md,.pdf');
 });

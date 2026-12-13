@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ApiError, apiRequest } from '../../api/client';
 import type { TemplateIdentity } from './investigationTemplates';
+import type { CitationCue } from './EvidenceInspection';
 
 const base = '/api/chat/local-investigations';
 const parameter = 'investigation';
@@ -20,14 +21,28 @@ export type SavedInvestigation = {
   id: string; owner_id: string; version: number; schema_version: 1; lifecycle: Lifecycle;
   content: Content; created_at: string; updated_at: string;
 };
-type Summary = Pick<SavedInvestigation, 'id' | 'lifecycle' | 'version' | 'updated_at'> & { title: string };
-type Page = { items: Summary[]; next_offset: number | null };
+type Progress = {
+  missing_information: boolean; evidence: number; evidence_attention: number; conclusions: number;
+  conclusion_attention: number; actions: number; action_attention: number; actions_completed: number; suggestions: number;
+  suggestion_attention: number; report: 'none' | 'stale' | 'generated' | 'acknowledged' | 'rejected';
+};
+type LibraryArea = 'overview' | 'equipment' | 'evidence' | 'conclusion' | 'report';
+type Summary = Pick<SavedInvestigation, 'id' | 'lifecycle' | 'version' | 'updated_at'> & {
+  title: string; equipment?: string; area?: string; problem?: string; progress?: Progress;
+};
+type Page = { items: Summary[]; next_offset: number | null; lifecycle_counts?: Record<Lifecycle, number> };
+const lifecycleLabels = { draft: 'Draft', active: 'Active', completed: 'Completed', archived: 'Archived' };
+const reportLabels = { none: 'Not generated', stale: 'Stale · Regenerate', generated: 'Awaiting acknowledgement',
+  acknowledged: 'Acknowledged', rejected: 'Rejected · Regenerate' };
 export type PersistenceSession = {
   initial?: SavedInvestigation;
+  initialArea?: LibraryArea;
+  citationSearch?: CitationCue;
+  citationSearchAvailable?: boolean;
   onPersisted: (record: SavedInvestigation) => void;
   onDirty: (dirty: boolean) => void;
 };
-type OperationState = 'loading' | 'creating' | 'saving' | 'transitioning';
+type OperationState = 'loading' | 'checking' | 'creating' | 'saving' | 'transitioning';
 const lifecycleActions: Record<Lifecycle, [Operation, string][]> = {
   draft: [['activate', 'Activate investigation'], ['archive', 'Archive investigation']],
   active: [['complete', 'Complete investigation'], ['archive', 'Archive investigation']],
@@ -76,14 +91,12 @@ export function useInvestigationPersistence(session: PersistenceSession | undefi
   const [message, setMessage] = useState(session?.initial ? 'Loaded from SQLite.' : '');
   const [conflict, setConflict] = useState(false);
   const controller = useRef<AbortController | null>(null);
+  const latestSaved = useRef(saved);
+  latestSaved.current = saved;
   const dirty = saved ? normalized(content) !== normalized(saved.content) : recordFields.some(([field]) => Boolean(content[field]));
   const readOnly = saved?.lifecycle === 'completed' || saved?.lifecycle === 'archived';
 
   useEffect(() => () => controller.current?.abort(), []);
-  useEffect(() => {
-    session?.onDirty(dirty);
-  }, [dirty, session?.onDirty]);
-
   const perform = async (status: OperationState, suffix: string, method: string, body?: unknown) => {
     if (!session || controller.current) return;
     const request = new AbortController();
@@ -95,19 +108,33 @@ export function useInvestigationPersistence(session: PersistenceSession | undefi
         method, signal: request.signal, cache: 'no-store', ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       }), saved?.id);
       if (request.signal.aborted || controller.current !== request) return;
+      if (latestSaved.current && response.version < latestSaved.current.version) {
+        throw new Error('The saved version advanced during the request');
+      }
       if (!saved ? response.version !== 1 || response.lifecycle !== 'draft'
-        : status === 'loading' ? response.version < saved.version : response.version !== saved.version + 1) {
+        : method === 'GET' ? response.version < saved.version : response.version !== saved.version + 1) {
         throw new Error('Unexpected investigation version');
       }
+      if (status === 'checking' && saved && response.version !== saved.version &&
+          normalized(response.content) !== normalized(content)) {
+        setConflict(true);
+        setMessage('A newer server version exists. Your draft is kept. Reload explicitly to replace the draft.');
+        return;
+      }
       setSaved(response);
-      apply(response);
+      if (status !== 'checking') apply(response);
       session.onPersisted(response);
       setConflict(false);
-      setMessage(status === 'loading' ? 'Loaded server version.' : 'Saved to SQLite.');
+      setMessage(status === 'checking' ? 'Server version checked. Compare any remaining draft before saving.'
+        : status === 'loading' ? 'Loaded server version.' : 'Saved to SQLite.');
     } catch (error) {
       if (!request.signal.aborted && controller.current === request) {
-        setConflict(error instanceof ApiError && error.status === 409);
-        setMessage(failureMessage(error));
+        const uncertain = !(error instanceof ApiError) || error.status >= 500 || error.status === 408;
+        if (method !== 'GET') setConflict(uncertain || error instanceof ApiError && error.status === 409);
+        setMessage(method !== 'GET' && uncertain
+          ? saved ? 'Save outcome unknown. Check the server version before retrying. Your draft is kept.'
+            : 'Creation outcome unknown. Check the investigation library for the draft before creating another.'
+          : failureMessage(error));
       }
     } finally {
       if (controller.current === request && !request.signal.aborted) {
@@ -122,7 +149,7 @@ export function useInvestigationPersistence(session: PersistenceSession | undefi
     observeVersion: (id: string, expected: number, next: number) => setSaved(previous =>
       previous?.id === id && previous.version === expected ? { ...previous, version: next } : previous),
     create: () => {
-      if (!saved && content.title?.trim() && content.problem?.trim()) void perform('creating', '', 'POST', JSON.parse(normalized(content)));
+      if (!saved && !conflict && content.title?.trim() && content.problem?.trim()) void perform('creating', '', 'POST', JSON.parse(normalized(content)));
     },
     save: () => {
       if (saved && dirty && !readOnly && !conflict && content.title?.trim() && content.problem?.trim()) {
@@ -134,6 +161,7 @@ export function useInvestigationPersistence(session: PersistenceSession | undefi
         void perform('loading', '/' + saved.id, 'GET');
       }
     },
+    check: () => { if (saved) void perform('checking', '/' + saved.id, 'GET'); },
     transition: (operation: Operation) => {
       if (saved && !dirty && !conflict) void perform('transitioning', '/' + saved.id + '/transition', 'POST',
         { expected_version: saved.version, operation });
@@ -151,7 +179,7 @@ export function InvestigationPersistenceControls({ state, valid }: {
       {readOnly && <p>{saved.lifecycle === 'archived' ? 'Archived' : 'Completed'} record · Read-only</p>}
     </> : <p>Create a saved draft from the investigation title and reported problem in Equipment details.</p>}
     <p>Lifecycle describes investigation progress. It grants no maintenance or operational authority.</p>
-    {busy && <p role="status">{{ loading: 'Loading server record…', creating: 'Creating investigation…',
+    {busy && <p role="status">{{ loading: 'Loading server record…', checking: 'Checking server version…', creating: 'Creating investigation…',
       saving: 'Saving investigation…', transitioning: 'Updating investigation lifecycle…' }[busy]}</p>}
     {state.message && <p role="status">{state.message}</p>}
     {dirty && <p>Record fields have unsaved changes.</p>}
@@ -159,11 +187,13 @@ export function InvestigationPersistenceControls({ state, valid }: {
       {!readOnly && <button type="button" className="underline disabled:opacity-50" disabled={!valid || !dirty || !!busy || conflict}
         onClick={state.save}>Save investigation changes</button>}
       <button type="button" className="underline disabled:opacity-50" disabled={!!busy} onClick={state.reload}>Reload server version</button>
+      {conflict && <button type="button" className="underline focus-visible:outline" disabled={!!busy}
+        onClick={state.check}>Check server version and keep draft</button>}
       {lifecycleActions[saved.lifecycle].map(([operation, label]) =>
         <button type="button" className="underline disabled:opacity-50" key={operation} disabled={dirty || !!busy || conflict}
           onClick={() => state.transition(operation)}>{label}</button>)}
     </div>}
-    <p>Saved fields include the selected template. Template field values, evidence, timeline, reviews, suggestions and reports remain transient.</p>
+    <p>The saved record includes the selected template. Template field values and timeline edits stay in this workspace.</p>
   </section>;
 }
 
@@ -174,15 +204,29 @@ function remember(id?: string) {
   window.history.replaceState(window.history.state, '', url);
 }
 
-export function InvestigationLibrary({ children }: { children: (session: PersistenceSession, key: number) => ReactNode }) {
+export function InvestigationLibrary({ children, citationHandoff }: {
+  children: (session: PersistenceSession, key: number) => ReactNode;
+  citationHandoff?: CitationCue;
+}) {
   const [initial, setInitial] = useState<SavedInvestigation>();
   const [profileKey, setProfileKey] = useState(0);
+  const [inLibrary, setInLibrary] = useState(true);
+  const [citationSearch, setCitationSearch] = useState<CitationCue>();
+  const latestCue = useRef(citationHandoff);
+  latestCue.current = citationHandoff;
+  const [initialArea, setInitialArea] = useState<LibraryArea>('overview');
+  const [search, setSearch] = useState('');
+  const [lifecycle, setLifecycle] = useState<Lifecycle | ''>('');
+  const [applied, setApplied] = useState({ search: '', lifecycle: '' });
   const [activeId, setActiveId] = useState<string>();
   const [busy, setBusy] = useState<'list' | 'load'>();
   const [notice, setNotice] = useState('');
   const [page, setPage] = useState<Page>();
   const [offset, setOffset] = useState(0);
   const dirty = useRef(false);
+  const libraryHeading = useRef<HTMLHeadingElement>(null);
+  const workspace = useRef<HTMLFieldSetElement>(null);
+  const restoreFocus = useRef(false);
   const controller = useRef<AbortController | null>(null);
   const onDirty = useRef((value: boolean) => { dirty.current = value; }).current;
 
@@ -205,15 +249,41 @@ export function InvestigationLibrary({ children }: { children: (session: Persist
     }
   };
 
-  const open = (id: string) => {
+  const open = (id: string, area: LibraryArea = 'overview', cue?: CitationCue) => {
     if (!idValid(id)) return;
     void request<SavedInvestigation>('load', '/' + id, item => {
       const record = validateRecord(item, id);
+      if (cue && (latestCue.current !== cue || cue.signal.aborted || record.owner_id !== cue.owner ||
+          (record.lifecycle !== 'draft' && record.lifecycle !== 'active'))) {
+        setNotice('The cited passage or destination could not be verified.');
+        return;
+      }
+      setCitationSearch(cue);
       setInitial(record);
+      setInitialArea(area);
+      setInLibrary(false);
       setActiveId(id);
       setProfileKey(key => key + 1);
       dirty.current = false;
       remember(id);
+    });
+  };
+  const permittedToSwitch = () => (!activeId && !dirty.current) ||
+    window.confirm('Switch investigations? Unsaved edits and transient workspace material will be cleared.');
+
+  const list = (start: number, filter = applied) => {
+    const params = new URLSearchParams({ limit: '20', offset: String(start) });
+    if (filter.lifecycle) params.set('lifecycle', filter.lifecycle);
+    if (filter.search.trim()) params.set('q', filter.search.trim());
+    void request<Page>('list', '?' + params, result => {
+      if (!Array.isArray(result?.items) || result.items.length > 20 ||
+          result.items.some(item => !idValid(item.id) || typeof item.title !== 'string' ||
+            !Object.hasOwn(lifecycleLabels, item.lifecycle))) {
+        throw new Error('Invalid investigation list');
+      }
+      setPage(result);
+      setOffset(start);
+      setApplied(filter);
     });
   };
   useEffect(() => {
@@ -221,6 +291,7 @@ export function InvestigationLibrary({ children }: { children: (session: Persist
     const linked = new URL(browser.location.href).searchParams.get(parameter);
     if (linked && idValid(linked)) open(linked);
     else if (linked) setNotice('Investigation not found.');
+    else list(0);
     const unload = (event: BeforeUnloadEvent) => {
       if (dirty.current) {
         event.preventDefault();
@@ -234,23 +305,27 @@ export function InvestigationLibrary({ children }: { children: (session: Persist
       browser.removeEventListener('beforeunload', unload);
     };
   }, []);
+  useEffect(() => {
+    if (!restoreFocus.current) return;
+    restoreFocus.current = false;
+    (inLibrary ? libraryHeading.current : workspace.current)?.focus();
+  }, [inLibrary]);
 
-  const permittedToSwitch = () => (!activeId && !dirty.current) ||
-    window.confirm('Switch investigations? Unsaved edits and transient workspace material will be cleared.');
-  const list = (start: number) => void request<Page>('list', '?limit=20&offset=' + start, result => {
-    if (!Array.isArray(result?.items) || result.items.some(item => !idValid(item.id) || typeof item.title !== 'string')) {
-      throw new Error('Invalid investigation list');
-    }
-    setPage(result);
-    setOffset(start);
-  });
-
-  return <section className="space-y-2" aria-label="Investigation library">
+  return <section className="space-y-3" aria-label="Investigation library">
     <div className="flex flex-wrap gap-3">
-      <button type="button" className="underline disabled:opacity-50" disabled={!!busy} onClick={() => list(0)}>List saved investigations</button>
-      <button type="button" className="underline disabled:opacity-50" disabled={!!busy} onClick={() => {
+      <button type="button" className="underline focus-visible:outline disabled:opacity-50" disabled={!!busy}
+        onClick={() => { if (!inLibrary) restoreFocus.current = true; setInLibrary(true); list(0); }}>List saved investigations</button>
+      {citationHandoff && !citationHandoff.signal.aborted && !inLibrary && citationSearch !== citationHandoff &&
+        <button type="button" className="underline focus-visible:outline" disabled={!!busy}
+          onClick={() => { restoreFocus.current = true; setInLibrary(true); list(0); }}>Choose an investigation for cited passage</button>}
+      {inLibrary && (activeId || profileKey > 0) && <button type="button" className="underline focus-visible:outline" disabled={!!busy}
+        onClick={() => { restoreFocus.current = true; setInLibrary(false); }}>Resume {initial?.content.title ?? 'unsaved investigation'}</button>}
+      <button type="button" className="underline focus-visible:outline disabled:opacity-50" disabled={!!busy} onClick={() => {
         if (!permittedToSwitch()) return;
         setInitial(undefined);
+        setCitationSearch(undefined);
+        setInitialArea('equipment');
+        setInLibrary(false);
         setActiveId(undefined);
         setProfileKey(key => key + 1);
         dirty.current = false;
@@ -259,19 +334,76 @@ export function InvestigationLibrary({ children }: { children: (session: Persist
     </div>
     {busy && <p role="status">{busy === 'load' ? 'Loading saved investigation…' : 'Loading investigation library…'}</p>}
     {notice && <p role="alert">{notice}</p>}
-    {page && <div className="space-y-1">
-      {!page.items.length && <p>No saved investigations on this page.</p>}
-      {page.items.map(item => <div key={item.id} className="break-words">
-        <button type="button" className="underline disabled:opacity-50" disabled={!!busy || activeId === item.id}
-          onClick={() => { if (permittedToSwitch()) open(item.id); }}>{item.title}</button> · {item.lifecycle} · Version {item.version}
-      </div>)}
-      {offset > 0 && <button type="button" className="mr-3 underline" disabled={!!busy} onClick={() => list(Math.max(0, offset - 20))}>Previous page</button>}
-      {page.next_offset !== null && <button type="button" className="underline" disabled={!!busy} onClick={() => list(page.next_offset!)}>Next page</button>}
-    </div>}
-    <fieldset disabled={busy === 'load'} className="min-w-0">
-      {children({ initial, onDirty, onPersisted: record => {
+    {inLibrary && <>
+      <h3 ref={libraryHeading} tabIndex={-1} className="font-semibold focus-visible:outline">Saved investigations</h3>
+      {citationHandoff && !citationHandoff.signal.aborted && <p>Choose a saved investigation to search for the cited passage.</p>}
+      {page?.lifecycle_counts && <dl aria-label="All saved investigations" className="flex flex-wrap gap-x-5 gap-y-2">
+        <div><dt>Total</dt><dd>{Object.values(page.lifecycle_counts).reduce((total, count) => total + count, 0)}</dd></div>
+        {Object.entries(lifecycleLabels).map(([key, label]) => <div key={key}>
+          <dt>{label}</dt><dd>{page.lifecycle_counts?.[key as Lifecycle] ?? 0}</dd>
+        </div>)}
+      </dl>}
+      <form className="flex flex-wrap items-end gap-3" onSubmit={event => {
+        event.preventDefault();
+        list(0, { search, lifecycle });
+      }}>
+        <label className="grid gap-1">Search investigations<input value={search} maxLength={120}
+          placeholder="Title, equipment, area, or problem" className="rounded border p-1 focus-visible:outline"
+          onChange={event => setSearch(event.target.value)} /></label>
+        <label className="grid gap-1">Lifecycle<select value={lifecycle} className="rounded border p-1 focus-visible:outline"
+          onChange={event => setLifecycle(event.target.value as Lifecycle | '')}>
+          <option value="">All lifecycles</option>
+          {Object.entries(lifecycleLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+        </select></label>
+        <button type="submit" className="underline focus-visible:outline" disabled={!!busy}>Apply filters</button>
+      </form>
+      {page && busy !== 'list' && <>
+        {!page.items.length && <p>{applied.search || applied.lifecycle ? 'No saved investigations match these filters.' : 'No saved investigations yet.'}</p>}
+        {page.items.length > 0 && <p>Recently updated first. Updates can move records between pages. Evidence status reflects the last saved check. Open Evidence to revalidate the exact passages.</p>}
+        <ul className="divide-y">
+          {page.items.map(item => {
+            const progress = item.progress;
+            const shortcut = (area: LibraryArea, label: string) => <button type="button"
+              className="underline focus-visible:outline disabled:opacity-50" disabled={!!busy || activeId === item.id}
+              aria-label={area === 'overview' ? undefined : label + ' for ' + item.title} onClick={() => { if (permittedToSwitch()) open(item.id, area); }}>{label}</button>;
+            return <li key={item.id} className="space-y-2 break-words py-3">
+              <div className="flex flex-wrap items-baseline gap-x-3">
+                {shortcut('overview', item.title)}
+                <span>{lifecycleLabels[item.lifecycle]} · Version {item.version}{activeId === item.id && ' · Selected'}</span>
+                {item.updated_at && <time dateTime={item.updated_at}>Updated {new Date(item.updated_at).toLocaleString()}</time>}
+              </div>
+              {(item.equipment || item.area) && <p>{[item.equipment, item.area].filter(Boolean).join(' · ')}</p>}
+              {item.problem && <p>{item.problem}</p>}
+              {progress ? <ul className="flex flex-wrap gap-x-4 gap-y-1 text-sm">
+                {progress.missing_information && <li>Missing information recorded</li>}
+                <li>Evidence · {progress.evidence ? `${progress.evidence} saved · ${progress.evidence_attention} require attention` : 'Not started'}</li>
+                <li>Conclusions · {progress.conclusions ? `${progress.conclusions} saved · ${progress.conclusion_attention} to review` : 'Not started'}</li>
+                <li>Actions · {progress.actions ? `${progress.actions_completed} investigator-marked completed of ${progress.actions} · ${progress.action_attention} proposed or awaiting review` : 'Not started'}</li>
+                <li>AI suggestions · {progress.suggestions ? `${progress.suggestions} unadopted · ${progress.suggestion_attention} to review` : 'No current unadopted suggestions'}</li>
+                <li>Final report · {reportLabels[progress.report]}</li>
+              </ul> : <p>Workflow status unavailable.</p>}
+              <div className="flex flex-wrap gap-3">{shortcut('evidence', 'Evidence')}
+                {shortcut('conclusion', 'Conclusions, actions and AI suggestions')}{shortcut('report', 'Report')}</div>
+              {citationHandoff && !citationHandoff.signal.aborted && (item.lifecycle === 'active' || item.lifecycle === 'draft') &&
+                <button type="button" className="underline focus-visible:outline" disabled={!!busy}
+                  aria-label={`Find cited passage in ${item.title}`} onClick={() => {
+                    if (latestCue.current === citationHandoff && !citationHandoff.signal.aborted && permittedToSwitch()) {
+                      open(item.id, 'evidence', citationHandoff);
+                    }
+                  }}>Find cited passage</button>}
+            </li>;
+          })}
+        </ul>
+        {offset > 0 && <button type="button" className="mr-3 underline focus-visible:outline" onClick={() => list(Math.max(0, offset - 20))}>Previous page</button>}
+        {page.next_offset !== null && <button type="button" className="underline focus-visible:outline" onClick={() => list(page.next_offset!)}>Next page</button>}
+      </>}
+    </>}
+    <fieldset ref={workspace} tabIndex={-1} hidden={inLibrary} disabled={busy === 'load'} className="min-w-0 focus-visible:outline">
+      {children({ initial, initialArea, citationSearch,
+        citationSearchAvailable: !inLibrary && !!citationSearch && citationSearch === citationHandoff && !citationSearch.signal.aborted,
+        onDirty, onPersisted: record => {
+        setInitial(record);
         setActiveId(record.id);
-        setPage(undefined);
         remember(record.id);
       } }, profileKey)}
     </fieldset>

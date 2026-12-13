@@ -515,6 +515,7 @@ async def _start_local_chat(app: FastAPI, stack: AsyncExitStack) -> None:
     from backend.local_dev import announce_viewer, new_viewer, runtime_settings, validate_profile
     from backend.local_history import LocalHistoryStore, LocalRetention, exclusive_history
     from backend.local_investigations import InvestigationStore
+    from backend.local_investigation_suggestions import SuggestionStore
     from backend.multimodal.local_images import LocalImages
     from backend.rag.local_knowledge import LocalKnowledge
     from backend.security.provenance_keystore import ProvenanceKeyRing
@@ -533,6 +534,7 @@ async def _start_local_chat(app: FastAPI, stack: AsyncExitStack) -> None:
         retention.ensure_root()
         stack.enter_context(exclusive_history(retention.root))
         history = LocalHistoryStore(retention, viewer)
+        SuggestionStore(history.path).recover_interrupted_at_startup(history.owner)
         app.state.local_investigations = InvestigationStore(history.path)
         cfg = runtime_settings(requested, root, history_db=history.path)
         registry = ConversationRegistry(history.path, transaction_connection=history.borrow_connection)

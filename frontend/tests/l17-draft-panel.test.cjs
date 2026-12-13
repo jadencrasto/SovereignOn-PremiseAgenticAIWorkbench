@@ -295,3 +295,24 @@ test('switching retained revisions aborts obsolete history responses', async () 
   assert.doesNotMatch(text(ui.render()), /Obsolete revision/);
   ui.unmount();
 });
+
+test('workflow review identifies saved turn drafts and does not approve them', async () => {
+  const requests = [];
+  let returned = 0;
+  const ui = panel(async (url, options) => {
+    requests.push({ url, method: options.method });
+    return { drafts: [{ ...draft, turn_id: 'origin', revision_turn_id: 'refinement' }] };
+  });
+  ui.props.activityReviewTurnId = 'refinement';
+  ui.props.onBackToActivity = () => { returned++; };
+  const tree = await ui.reconcile();
+  assert.match(text(tree), /Drafts linked to this turn are marked below/);
+  assert.match(text(tree), /Linked to selected turn/);
+  assert.ok(action(tree, 'Confirm local review of revision ' + draft.revision));
+  assert.equal(action(tree, 'Export locally'), undefined);
+  action(tree, 'Back to workflow activity').props.onClick();
+  assert.equal(returned, 1);
+  assert.deepEqual(requests, [{ url: '/api/chat/sessions/owned-session/drafts', method: undefined }]);
+  ui.props.activityReviewTurnId = 'other';
+  assert.match(text(ui.render()), /No listed draft is linked to this turn/);
+});

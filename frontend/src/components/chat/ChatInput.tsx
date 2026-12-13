@@ -530,7 +530,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
           <textarea
             ref={textareaRef}
             id="chat-input-textarea"
-            aria-label="Message"
+            aria-label={textOnly && localImage ? 'Task instructions' : 'Message'}
             value={value}
             onChange={handleTextChange}
             onKeyDown={handleKeyDown}

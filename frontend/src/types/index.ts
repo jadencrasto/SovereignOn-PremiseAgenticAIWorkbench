@@ -122,6 +122,7 @@ export interface ChatMessage {
   withheld?: boolean;
   localTurn?: LocalTurnState;
   localPreview?: boolean;
+  localPreviewAttempt?: number;
   checkingLocalOutcome?: boolean;
   clientInterrupted?: boolean;
   savedTask?: { status: string; approvalStates: string[] };
@@ -144,6 +145,7 @@ export interface ChatMessage {
 }
 
 export interface LocalTurnState {
+  template?: { id: string; version: number };
   draft_turn_ids?: string[] | null;
   draft_target?: { id: string; revision: number };
   draft_source_ids?: string[];

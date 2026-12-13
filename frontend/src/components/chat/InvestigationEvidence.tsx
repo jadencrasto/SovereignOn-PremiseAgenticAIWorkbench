@@ -1,6 +1,7 @@
 import { apiRequest } from '../../api/client';
 import type { ComparisonSource } from './DocumentComparison';
 import type { TimelineSelection } from './MaintenanceTimeline';
+import type { CitationCue } from './EvidenceInspection';
 
 export type SourceRef = Pick<ComparisonSource, 'source_id' | 'revision' | 'digest'>;
 export type Selection = TimelineSelection;
@@ -22,9 +23,20 @@ export async function searchEvidence(query: string, source: SourceRef | undefine
   return reply.items;
 }
 
-function locatorKey(citation: Hit['citation']) {
+function locatorKey(citation: CitationCue['citation']) {
   return JSON.stringify([citation.line, citation.line_end, citation.start, citation.end,
     Object.entries(citation.document_locator ?? {}).sort()]);
+}
+
+export function matchesCitedPassage(hit: Hit, cue: CitationCue) {
+  const citation = cue.citation;
+  return !cue.signal.aborted && !!citation.document_locator && !!hit.citation.document_locator &&
+    sourceKey(hit.reference) === sourceKey(citation) && sourceKey(hit.citation) === sourceKey(citation) &&
+    Number.isSafeInteger(hit.reference.passage) && hit.reference.passage >= 0 &&
+    /^[a-f0-9]{64}$/.test(hit.reference.excerpt_digest) &&
+    hit.citation.passage_id === citation.passage_id &&
+    hit.citation.passage_id === `${hit.reference.source_id}_chunk_${hit.reference.passage}` &&
+    locatorKey(hit.citation) === locatorKey(citation);
 }
 
 export function matchesPassage(hit: Hit, selection: Selection) {

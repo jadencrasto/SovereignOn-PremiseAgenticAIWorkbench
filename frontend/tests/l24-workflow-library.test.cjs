@@ -190,6 +190,43 @@ test('L30.2 distinguishes denied and unknown eligibility from an admitted local 
   assert.ok(button(tree, 'Retry workflow'));
 });
 
+test('opening a conversation or draft requires the same attempt confirmed in workflow detail', async () => {
+  for (const action of ['Open conversation', 'Open draft and revisions']) {
+    let detail = completed;
+    const opens = [];
+    const view = mount({ readWorkflow: async () => detail }, { onOpen: async (...args) => opens.push(args) });
+    click(await view.reconcile(), item.objective);
+    const prior = await view.reconcile();
+    detail = { ...completed, attempt: 2 };
+    click(prior, action);
+    await tick();
+    assert.deepEqual(opens, []);
+    assert.match(label(view.render()), /workflow changed/i);
+    assert.match(label(view.render()), /Saved attempt 2/);
+  }
+});
+
+test('fresh template configuration hands off only rechecked historical detail', async () => {
+  const historical = { ...completed, template: { id: 'technical_document_analysis', version: 1 }, can_reuse: false };
+  let detail = historical;
+  const configured = [];
+  const view = mount({ readWorkflow: async () => detail }, {
+    onConfigureTemplate: async (item, signal) => configured.push([item, signal.aborted]),
+  });
+  click(await view.reconcile(), item.objective);
+  let tree = await view.reconcile();
+  assert.deepEqual(configured, []);
+  detail = { ...historical, attempt: 2 };
+  click(tree, 'Configure new template run');
+  await tick();
+  assert.deepEqual(configured, []);
+  assert.match(label(view.render()), /workflow changed/i);
+  tree = view.render();
+  click(tree, 'Configure new template run');
+  await tick();
+  assert.deepEqual(configured, [[detail, false]]);
+});
+
 test('L30.2 rejects different identities and stale revisions or attempts during action refresh', async () => {
   const original = { ...completed, state: 'waiting_clarification', plan_revision: 1, can_resume: true };
   for (const change of [{ session_id: 'other-conversation' }, { id: 'other-workflow' }, { plan_revision: 2 }, { attempt: 2 }]) {

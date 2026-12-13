@@ -131,6 +131,13 @@ def model_readiness(state, selected: str, capability: str = 'chat') -> dict:
     return {'id': selected, **status, 'identity_evidence': 'provider_digest' if digest else 'unavailable'}
 
 
+def local_chat_model_digest(state, selected: str) -> str | None:
+    """Return the observed loopback inventory digest for a configured text model."""
+    identity = _identity(state, selected, 'chat')
+    inventory = _current_inventory(state)
+    return _observed_digest(inventory[2], identity[1]) if identity and inventory else None
+
+
 def _report(state, selected_model: str | None = None, vision_model: str | None = None) -> dict:
     from backend.multimodal.text_file import text_understanding_enabled
 

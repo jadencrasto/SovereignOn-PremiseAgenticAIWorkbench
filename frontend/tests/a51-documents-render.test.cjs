@@ -99,7 +99,8 @@ test('local knowledge discards a superseded source list and uses advertised extr
   pending[0].resolve({ document_formats: ['xlsx'], sources: [{ source_id: 'old', label: 'old.xlsx' }] });
   await new Promise(setImmediate);
   const view = flatten(render());
-  assert.match(view, /TXT, MD, PDF/);
+  assert.match(view, /Import formats · TXT, MD, PDF\./);
   assert.match(view, /new.pdf.*Revision 2.*Partially extracted/);
-  assert.doesNotMatch(view, /old.xlsx|XLSX|Indexed/);
+  assert.match(view, /Unavailable parsers · DOCX, XLSX/);
+  assert.doesNotMatch(view, /old\.xlsx|Indexed/);
 });

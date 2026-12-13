@@ -15,6 +15,10 @@ const byTitle=(node,title)=>find(node,n=>n.props?.title===title);
 const tick=()=>new Promise(r=>setImmediate(r));
 async function setup(){slots=[];ids=['a','a'];deleted=[];renamed=[];selected=[];records={a:{session_id:'a',title:'Original',created_at:'2026-01-01T00:00:00Z',updated_at:'2026-01-02T00:00:00Z',messages:[{id:'u',role:'user',content:'hello'},{id:'x',role:'assistant',content:'[Response withheld: source access cannot be verified.]',withheld:true}]}};global.window={confirm:()=>true};render();effectCleanups=effects.map(effect=>effect());await tick();await tick();return render()}
 const event={stopPropagation(){}};
+test('loading owned history rejects a response for another conversation', async () => {
+  records = { a: { session_id: 'b', messages: [{ role: 'assistant', content: 'Foreign result' }] } };
+  await assert.rejects(mod.exports.loadSession('a'), /returned conversation could not be verified/);
+});
 test('image history carries attachment metadata without a preview URL', async () => {
   records = { a: { session_id: 'a', messages: [{
     role: 'user', content: 'Describe this image', attachments: [{
@@ -76,6 +80,7 @@ test('the local workflow tab shares the history drawer without reloading all con
   const previous = mocksApi.fetchSessions;
   const onOpen = async () => {};
   props.workflows = { onOpen, onReuse: async () => {} };
+  props.onViewChange = view => { props.workflowView = view === 'workflows'; };
   try {
     const tree = await setup();
     let loads = 0;
@@ -89,5 +94,7 @@ test('the local workflow tab shares the history drawer without reloading all con
   } finally {
     mocksApi.fetchSessions = previous;
     delete props.workflows;
+    delete props.workflowView;
+    delete props.onViewChange;
   }
 });

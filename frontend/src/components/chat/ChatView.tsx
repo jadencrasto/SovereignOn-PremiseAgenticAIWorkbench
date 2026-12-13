@@ -11,6 +11,11 @@ import type { ChatMessage, ImageAttachment, LocalWorkflowPreview, SourceReferenc
 import { MessageList } from './MessageList';
 import { ChatInput } from './ChatInput';
 import { LocalKnowledgePanel } from './LocalKnowledgePanel';
+import { LocalWorkflowSetup, type LocalHistoryView } from './LocalWorkflowSetup';
+import { WorkflowTemplates } from './WorkflowTemplates';
+import type { HistoricalTemplateContext, TemplateSource } from '../../api/workflows';
+import type { CitationCue } from './EvidenceInspection';
+import { LocalWorkflowActivity, type WorkflowAttempt } from './LocalWorkflowActivity';
 import { LocalDraftPanel } from './LocalDraftPanel';
 import { WorkflowClarification } from './WorkflowClarification';
 import { useWorkbench } from '../../context/WorkbenchContext';
@@ -113,7 +118,7 @@ function matchesComparisonSources(batch: TextFileBatch, sources: NonNullable<Str
 export const ChatView: React.FC = () => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [isStreaming, setIsStreaming] = useState<boolean>(false);
-  const [isHistoryOpen, setIsHistoryOpen] = useState<boolean>(false);
+  const [historyView, setHistoryView] = useState<LocalHistoryView | null>(null);
   const [activeSessionId, setActiveSessionId] = useState<string>('');
   const [sessionTitle, setSessionTitle] = useState<string>('New Conversation');
   const [sessionCount, setSessionCount] = useState<number>(0);
@@ -233,7 +238,7 @@ export const ChatView: React.FC = () => {
     releaseAttachmentUrls();
     setDraftRevision(revision => revision + 1);
     setRestoring(false);
-    setIsHistoryOpen(false);
+    setHistoryView(null);
     setActiveSessionId('');
     setSessionTitle('New Conversation');
     setMessages([]);
@@ -247,7 +252,7 @@ export const ChatView: React.FC = () => {
   }, [clearConversation, addToast, refreshUser]);
 
   const refreshLocalHistory = useCallback(async (id: string, version = selectionVersion.current,
-    expected?: Pick<LocalSubmission, 'turn_id' | 'attempt'>) => {
+    expected?: Pick<LocalSubmission, 'turn_id' | 'attempt'> & { admissionRejected?: boolean }) => {
     const request = ++historyRequest.current;
     const isCurrent = () => selectionVersion.current === version && historyRequest.current === request;
     try {
@@ -262,7 +267,7 @@ export const ChatView: React.FC = () => {
         addToast('info', 'History shows a newer attempt. The earlier attempt’s final outcome is unconfirmed.');
       }
       setLocalNotice(pendingLocal.current ? 'The server has not confirmed this submission. The final outcome is unknown.'
-        : expected && (!saved || saved.attempt < expected.attempt)
+        : expected && !expected.admissionRejected && (!saved || saved.attempt < expected.attempt)
           ? 'Saved recovery information for this attempt is unavailable. Its final outcome is unknown.' : '');
       return session;
     } catch (error) {
@@ -270,12 +275,12 @@ export const ChatView: React.FC = () => {
       const status = (error as {status?: number})?.status;
       if (status === 401) {
         handleSessionExpired();
-      } else if (status === 404) {
+      } else if (status === 403 || status === 404) {
         clearConversation();
         updateSessionCount();
         addToast('info', 'This conversation is no longer available.');
       } else {
-        setLocalNotice(expected
+        setLocalNotice(expected && !expected.admissionRejected
           ? 'Conversation history is unavailable. The final outcome of this attempt is unconfirmed. Refresh when the connection returns.'
           : 'Conversation history is unavailable. Refresh it when the connection returns.');
         // A preview from a broken stream cannot be treated as a final message.
@@ -343,12 +348,15 @@ export const ChatView: React.FC = () => {
     const controller = new AbortController();
     const previewId = `preview-${command.turn_id}`;
     let evidenceRejected = false;
+    let admissionRejected = false;
+    let accepted = false;
     const current = () => version === selectionVersion.current && abortControllerRef.current === controller;
     historyRequest.current++;
     abortControllerRef.current = controller;
     sendingLocal.current = command;
     pendingLocal.current = command;
     setReviewedWorkflow(undefined);
+    setDraftReviewAttempt(undefined);
     setWorkflowReview(undefined);
     setLocalNotice('');
     setLocalAccepted(false);
@@ -357,7 +365,7 @@ export const ChatView: React.FC = () => {
       ...previous.filter(message => message.id !== command.turn_id && message.id !== previewId),
       { id: command.turn_id, role: 'user', content: command.message, timestamp: new Date().toLocaleTimeString() },
       { id: previewId, role: 'assistant', content: '', timestamp: '', model_used: command.model,
-        isStreaming: true, localPreview: true },
+        isStreaming: true, localPreview: true, localPreviewAttempt: command.attempt },
     ]);
     const recordStage = (stage: NonNullable<ChatMessage['localActivity']>[number]) => {
       setMessages(previous => previous.map(message => {
@@ -370,7 +378,7 @@ export const ChatView: React.FC = () => {
     };
     try {
       const callbacks = guardChatCallbacks({
-        onAccepted: () => { setLocalAccepted(true); recordStage({ stage: 'accepted' }); },
+        onAccepted: () => { accepted = true; setLocalAccepted(true); recordStage({ stage: 'accepted' }); },
         onAgentStatus: (status: string, tool?: string) => {
           if (status !== 'planning' && status !== 'tool_selected' && status !== 'analyzing_image' && status !== 'awaiting_model' &&
               status !== 'drafting' && status !== 'retrieving_evidence' && status !== 'comparing_evidence') return;
@@ -385,6 +393,12 @@ export const ChatView: React.FC = () => {
         onDone: () => {},
         onError: (message: string, info?: StreamErrorInfo) => {
           if (info?.status === 401) handleSessionExpired();
+          if (command.workflow_template && !accepted && [403, 404, 409, 422, 503].includes(info?.status ?? 0) &&
+              info?.code !== 'TURN_RUNNING') {
+            admissionRejected = true;
+            pendingLocal.current = null;
+            addToast('info', message);
+          }
           if (draftEvidenceRejected(info)) {
             evidenceRejected = true;
             pendingLocal.current = null;
@@ -407,7 +421,10 @@ export const ChatView: React.FC = () => {
         },
       }, current);
       if (reply) await streamLocalClarification(command, reply, callbacks, controller.signal);
-      else await streamChat(command, callbacks, controller.signal);
+      else {
+        const { model, ...submission } = command;
+        await streamChat(command.workflow_template ? submission : { ...submission, model }, callbacks, controller.signal);
+      }
     } catch {
       // Network errors are reconciled by the same read-only history request.
     } finally {
@@ -416,7 +433,9 @@ export const ChatView: React.FC = () => {
           ? { ...message, content: '', isStreaming: false, checkingLocalOutcome: true } : message));
         setLocalNotice('Checking server-owned conversation history…');
         const beforeRead = sourceRevision.current;
-        await refreshLocalHistory(command.session_id, version, evidenceRejected ? undefined : command);
+        await refreshLocalHistory(command.session_id, version, evidenceRejected ? undefined : {
+          turn_id: command.turn_id, attempt: command.attempt, admissionRejected,
+        });
         if (current()) {
           abortControllerRef.current = null;
           sendingLocal.current = null;
@@ -1193,7 +1212,7 @@ export const ChatView: React.FC = () => {
         sendingLocal.current = null;
         setLocalAccepted(false);
         setIsStreaming(false);
-        setMessages(previous => previous.map(message => message.id === `preview-${attempt.turn_id}` && message.localPreview
+        setMessages(previous => previous.map(message => message.id === `preview-${attempt.turn_id}` && message.localPreview && message.localPreviewAttempt === attempt.attempt
           ? { ...message, content: '', isStreaming: false, checkingLocalOutcome: true } : message));
       }
     } catch (error) {
@@ -1257,6 +1276,10 @@ export const ChatView: React.FC = () => {
 
   // Start a fresh, clean conversation session
   const handleStartNewChat = () => {
+    if (local) {
+      focusNewTask.current = true;
+      setHistoryView(null);
+    }
     leaveConversation();
     selectionVersion.current++;
     releaseAttachmentUrls();
@@ -1267,6 +1290,7 @@ export const ChatView: React.FC = () => {
     setSessionTitle('New Conversation');
     setMessages([]);
     setReviewedWorkflow(undefined);
+    setDraftReviewAttempt(undefined);
     addToast('info', 'Started new conversation session.');
   };
 
@@ -1282,10 +1306,11 @@ export const ChatView: React.FC = () => {
     setSessionTitle(session.title);
     setMessages(session.messages);
     setReviewedWorkflow(undefined);
+    setDraftReviewAttempt(undefined);
     addToast('info', `Opened conversation: ${session.title}`);
   };
 
-  const [reviewedWorkflow, setReviewedWorkflow] = useState<{ session: string; turn: string; message: string; draftId?: string }>();
+  const [reviewedWorkflow, setReviewedWorkflow] = useState<{ session: string; turn: string; attempt: number; message: string; draftId?: string }>();
 
   useEffect(() => {
     modelSelection.current = { selectedModel, selectedVisionModel, capabilities };
@@ -1368,16 +1393,82 @@ export const ChatView: React.FC = () => {
     };
   }, [local, activeSessionId, isStreaming, localStopping, localRunning, refreshLocalHistory]);
 
+  const focusNewTask = useRef(false);
+  useEffect(() => {
+    if (!focusNewTask.current) return;
+    focusNewTask.current = false;
+    document.getElementById('chat-input-textarea')?.focus();
+  }, [draftRevision]);
+
+  const [draftReviewAttempt, setDraftReviewAttempt] = useState<WorkflowAttempt & { session: string }>();
+  const openedWorkflow = reviewedWorkflow?.session === activeSessionId ? reviewedWorkflow : undefined;
+  const exactOpenedWorkflow = openedWorkflow && messages.some(message => message.role === 'user' && !message.withheld &&
+    message.id === openedWorkflow.turn && message.localTurn?.attempt === openedWorkflow.attempt) ? openedWorkflow : undefined;
+  const exactDraftReview = draftReviewAttempt?.session === activeSessionId && messages.some(message =>
+    message.role === 'user' && !message.withheld && message.id === draftReviewAttempt.turn &&
+    message.localTurn?.attempt === draftReviewAttempt.attempt && message.localTurn.state === 'completed' &&
+    messages.some(reply => reply.role === 'assistant' && !reply.withheld && !reply.localPreview &&
+      reply.id === message.localTurn?.assistant_id)) ? draftReviewAttempt : undefined;
+  const [templatesOpen, setTemplatesOpen] = useState(false);
+  const [templateInventory, setTemplateInventory] = useState<TemplateSource[]>();
+  const [historicalTemplate, setHistoricalTemplate] = useState<{ owner: string; generation: number; context: HistoricalTemplateContext }>();
+  const [citationHandoff, setCitationHandoff] = useState<{ generation: number; cue: CitationCue }>();
+  const savedKnowledge = local && historyRetention === 'durable' && knowledgeAvailable;
+  const currentOwner = useRef(user?.id);
+  currentOwner.current = user?.id;
+  const citationAvailable = (citation: CitationCue['citation']) =>
+    !!citation.document_locator && !!templateInventory?.some(source => source.source_id === citation.source_id &&
+      source.revision === citation.revision && source.digest === citation.digest && source.passages > 0 &&
+      source.document?.format === citation.document_locator?.format);
+  const currentCitationCue = (cue: CitationCue) => savedKnowledge && !cue.signal.aborted &&
+    cue.owner === currentOwner.current && cue.sessionId === activeSessionId && citationAvailable(cue.citation) &&
+    messages.some(message => message.id === cue.turnId && message.role === 'user' && !message.withheld &&
+      message.localTurn?.attempt === cue.attempt && message.localTurn.state === 'completed' &&
+      message.localTurn.assistant_id === cue.messageId && !message.localTurn.knowledge_scope_stale) &&
+    messages.some(message => message.id === cue.messageId && message.role === 'assistant' &&
+      !message.withheld && !message.localPreview && !message.isStreaming);
+  const liveCitationCue = citationHandoff?.generation === draftPanelVersion &&
+    currentCitationCue(citationHandoff.cue) ? citationHandoff.cue : undefined;
+  useEffect(() => {
+    if (!citationHandoff) return;
+    const signal = citationHandoff.cue.signal;
+    const discard = () => setCitationHandoff(previous => previous === citationHandoff ? undefined : previous);
+    if (!liveCitationCue || signal.aborted) { discard(); return; }
+    signal.addEventListener('abort', discard, { once: true });
+    return () => signal.removeEventListener('abort', discard);
+  }, [citationHandoff, liveCitationCue]);
+  const closeTemplates = () => {
+    setTemplatesOpen(false);
+    setHistoricalTemplate(undefined);
+    document.getElementById('local-templates-entry')?.focus();
+  };
+  const backToActivity = () => {
+    const activity = document.getElementById('local-workflow-activity');
+    activity?.click();
+    activity?.focus();
+  };
+
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-white font-sans">
       {/* 1. Main Workspace Top Header */}
       <div className="border-b border-slate-200 px-3 py-1.5 sm:px-4 flex flex-wrap items-center justify-between gap-1.5 shrink-0 bg-white/95 backdrop-blur-md z-20 shadow-sm">
+        {local ? <LocalWorkflowSetup historyView={historyView} onHistory={view => {
+          setTemplatesOpen(false);
+          setHistoryView(current => current === view ? null : view);
+        }}
+          templatesOpen={templatesOpen} onTemplates={() => {
+            setHistoryView(null); setHistoricalTemplate(undefined); setTemplatesOpen(open => !open);
+          }}
+          closeHistory={() => { setHistoryView(null); setTemplatesOpen(false); }}
+          onNew={() => { setTemplatesOpen(false); handleStartNewChat(); }}
+          retention={historyRetention} checking={isCheckingHealth} knowledgeAvailable={knowledgeAvailable}
+          modelEligible={!textDisabled} imageEligible={!imageDisabled} toolsAvailable={capabilities?.local_tools?.enabled === true} /> :
         <div className="flex items-center gap-3">
           {/* History Toggle Button */}
           <button
-            onClick={() => setIsHistoryOpen(!isHistoryOpen)}
+            onClick={() => setHistoryView(historyView ? null : 'conversations')}
             className={`px-3 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-2 transition-all ${
-              isHistoryOpen
+              historyView
                 ? 'bg-blue-50 text-blue-700 border-blue-200 shadow-sm'
                 : 'bg-white text-slate-600 border-slate-200 hover:border-blue-300 hover:text-blue-600 shadow-sm'
             }`}
@@ -1411,10 +1502,11 @@ export const ChatView: React.FC = () => {
               {activeSessionId ? `(${activeSessionId.substring(0, 8)}...)` : ''}
             </span>
           </div>
-        </div>
+        </div>}
 
         {/* Right Status */}
         <div className="flex items-center gap-3 text-xs">
+          {local && <span className="font-semibold text-slate-800 break-words">{sessionTitle}</span>}
           <span className="text-xs text-slate-500 hidden md:inline">
             Model: <strong className="text-blue-600">{selectedModel}</strong>
           </span>
@@ -1423,10 +1515,34 @@ export const ChatView: React.FC = () => {
       </div>
 
       <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+      {local && templatesOpen && <WorkflowTemplates key={activeSessionId + ':' + draftRevision}
+        historicalContext={historicalTemplate?.owner === user?.id && historicalTemplate?.generation === draftPanelVersion
+          ? historicalTemplate.context : undefined}
+        sources={templateInventory} knowledgeAvailable={knowledgeAvailable}
+        contextKey={JSON.stringify([selectedModel, textDisabled, capabilities?.models?.default_chat?.id,
+          capabilities?.models?.default_chat?.state, capabilities?.local_tools?.tools.unit_conversion.available])}
+        prepareSession={async signal => activeSessionId || (await createSession(signal)).session_id}
+        onConfirm={command => {
+          if (abortControllerRef.current || creating.current || localRunning || restoring || localNotice || clarification || workflowReview) {
+            addToast('info', 'Finish the current action before confirming a new template preview.');
+            return false;
+          }
+          if (!activeSessionId) handleSelectSession({ id: command.session_id, title: 'New task', messages: [],
+            createdAt: Date.now(), updatedAt: Date.now(), model: '' });
+          else if (activeSessionId !== command.session_id) return false;
+          closeTemplates();
+          void runLocalSubmission(command);
+          return true;
+        }} onClose={closeTemplates} />}
       {/* 2. Persistent Chat History Drawer */}
-      {isHistoryOpen && <ChatHistorySidebar
-        isOpen={isHistoryOpen}
-        onClose={() => setIsHistoryOpen(false)}
+      {historyView && <ChatHistorySidebar
+        isOpen={Boolean(historyView)}
+        workflowView={historyView === 'workflows'}
+        onViewChange={local ? setHistoryView : undefined}
+        onClose={() => {
+          setHistoryView(null);
+          if (local) document.getElementById(`local-${historyView}-entry`)?.focus();
+        }}
         currentSessionId={activeSessionId}
         sourceRevision={local ? sourceRevision : undefined}
         onSelectSession={handleSelectSession}
@@ -1434,11 +1550,34 @@ export const ChatView: React.FC = () => {
         onDeleted={updateSessionCount}
         refreshKey={historyRevision}
         workflows={local ? {
+          onConfigureTemplate: async (item, signal) => {
+            const owner = user?.id;
+            if (!owner || !item.template || signal.aborted || selectionVersion.current !== draftPanelVersion) return;
+            const history = await loadSession(item.session_id, signal);
+            if (signal.aborted || selectionVersion.current !== draftPanelVersion || currentOwner.current !== owner) return;
+            const turn = history.messages.find(message => message.role === 'user' && !message.withheld &&
+              message.id === item.id && message.localTurn?.attempt === item.attempt &&
+              message.localTurn.template?.id === item.template?.id &&
+              message.localTurn.template?.version === item.template?.version);
+            if (history.id !== item.session_id || !turn) throw new Error('The historical attempt could not be verified.');
+            setHistoricalTemplate({ owner, generation: draftPanelVersion, context: {
+              template: item.template, objective: turn.content,
+              sources: turn.localTurn?.knowledge_scope?.sources ?? item.sources.map(source => ({
+                source_id: source.id, revision: source.revision, label: source.label,
+              })),
+            } });
+            setHistoryView(null);
+            setTemplatesOpen(true);
+          },
           onOpen: async (item, action, signal, draftId) => {
+            const version = selectionVersion.current;
             const sourceVersion = sourceRevision.current;
-            const session = await loadSession(item.session_id);
-            if (signal.aborted) return;
+            const session = await loadSession(item.session_id, signal);
+            if (signal.aborted || selectionVersion.current !== version) return;
             if (sourceVersion !== sourceRevision.current) throw new Error('Local sources changed. Open the workflow again.');
+            const turn = session.messages.find(message => message.role === 'user' && !message.withheld &&
+              message.id === item.id && message.localTurn?.attempt === item.attempt);
+            if (!turn) throw new Error('The saved attempt is no longer available. Refresh workflows before opening it.');
             const latest = latestLocalUser(session.messages);
             const changed = latest?.id !== item.id || latest.localTurn?.attempt !== item.attempt ||
               (latest.localTurn?.plan_revision ?? null) !== item.plan_revision;
@@ -1448,17 +1587,18 @@ export const ChatView: React.FC = () => {
             const retry = action === 'retry' && !changed ? retryLocalSubmission(session.id, latest) : null;
             if (action === 'retry' && !retry) throw new Error('This attempt can no longer be retried.');
             handleSelectSession(session);
-            const turn = session.messages.find(message => message.id === item.id);
-            setReviewedWorkflow({ session: session.id, turn: item.id, message: turn?.localTurn?.assistant_id || item.id, draftId });
-            setIsHistoryOpen(false);
+            setReviewedWorkflow({ session: session.id, turn: item.id, attempt: item.attempt,
+              message: turn.localTurn?.assistant_id || item.id, draftId });
+            setHistoryView(null);
             if (retry) void runLocalSubmission(retry);
           },
           onReuse: async (template, signal) => {
+            const version = selectionVersion.current;
             const created = await createSession(signal);
-            if (signal.aborted) return;
+            if (signal.aborted || selectionVersion.current !== version) return;
             handleSelectSession({ id: created.session_id, title: 'New task', messages: [],
               createdAt: Date.now(), updatedAt: Date.now(), model: '' });
-            setIsHistoryOpen(false);
+            setHistoryView(null);
             void reviewLocalWorkflow({ session_id: created.session_id, turn_id: template.turn_id,
               message: template.message, attempt: 1, model: selectedModel,
               knowledge_source_ids: template.knowledge_source_ids ?? undefined });
@@ -1468,10 +1608,29 @@ export const ChatView: React.FC = () => {
         onRenamed={(id, title) => { if (id === activeSessionId) setSessionTitle(title); }}
       />}
 
+      {local && activeSessionId && <LocalWorkflowActivity
+        key={JSON.stringify([activeSessionId, openedWorkflow?.turn, openedWorkflow?.attempt])}
+        sessionId={activeSessionId} messages={messages} pending={sendingLocal.current ?? pendingLocal.current}
+        selectedByHistory={openedWorkflow} onReview={attempt => {
+          if (selectionVersion.current !== draftPanelVersion) return;
+          setDraftReviewAttempt({ ...attempt, session: activeSessionId });
+          openDraftEvidence();
+        }} onOpenInvestigations={historyRetention === 'durable' && knowledgeAvailable ? () => {
+          if (selectionVersion.current !== draftPanelVersion) return;
+          document.getElementById('local-saved-investigations')?.click();
+        } : undefined} />}
       {/* 3. Message List with Visual Explanations & Mermaid Renderers */}
       <MessageList
         messages={messages}
         evidenceSessionId={local ? activeSessionId : undefined}
+        evidenceOwner={savedKnowledge && templateInventory ? user?.id : undefined}
+        citationAvailable={citationAvailable}
+        onCitationHandoff={savedKnowledge && templateInventory ? cue => {
+          if (selectionVersion.current !== draftPanelVersion || !currentCitationCue(cue)) return;
+          setCitationHandoff({ generation: draftPanelVersion, cue });
+          document.getElementById('local-saved-investigations')?.click();
+        } : undefined}
+        onBackToActivity={local && activeSessionId && (lastLocalUser || sendingLocal.current || pendingLocal.current) ? backToActivity : undefined}
         renderDraftEvidenceAction={local && activeSessionId ? messageId => {
           const turnId = evidenceByReply.get(messageId);
           if (!turnId) return null;
@@ -1485,7 +1644,7 @@ export const ChatView: React.FC = () => {
               openDraftEvidence();
             }}>{selected ? 'Review selected draft evidence' : full ? 'Review draft evidence limit' : 'Select answer for draft'}</button>;
         } : undefined}
-        focusMessageId={reviewedWorkflow?.session === activeSessionId ? reviewedWorkflow.message : undefined}
+        focusMessageId={exactOpenedWorkflow?.message}
         onSelectPrompt={handleSendMessage}
         onApprove={approvalsAllowed ? handleApprove : undefined}
         onReject={approvalsAllowed ? handleReject : undefined}
@@ -1513,9 +1672,11 @@ export const ChatView: React.FC = () => {
         </div>
       )}
       {local && <LocalKnowledgePanel available={knowledgeAvailable} checking={isCheckingHealth} active={knowledgeActive}
+        citationHandoff={liveCitationCue}
         comparisonModel={textDisabled ? undefined : selectedModel} comparisonContext={activeSessionId} investigationRetention={historyRetention}
         setActive={setKnowledgeActive} selection={knowledgeSelection} setSelection={setKnowledgeSelection}
-        onRevision={refreshAfterSourceChange} onInventory={setUsableKnowledgeSources} onAskSource={sourceId => {
+        onRevision={refreshAfterSourceChange} onInventory={setUsableKnowledgeSources}
+        onTemplateInventory={setTemplateInventory} onAskSource={sourceId => {
           if (!knowledgeAvailable || !usableKnowledgeSources?.includes(sourceId)) return;
           setKnowledgeSelection([sourceId]);
           setKnowledgeActive(true);
@@ -1524,6 +1685,7 @@ export const ChatView: React.FC = () => {
       {local && workflowReview?.command.session_id === activeSessionId && (
         <section aria-label="Task preview" className="mx-5 my-2 max-h-[35vh] shrink-0 space-y-2 overflow-auto rounded border border-slate-200 px-3 py-2 text-sm">
           <h2 className="font-medium">Review task</h2>
+          <p className="break-words">Model selection for this task · {workflowReview.command.model || 'No model selected'}</p>
           <p className="break-words">{workflowReview.preview?.objective ?? workflowReview.command.message}</p>
           {!!workflowReview.preview?.sources.length && <p className="break-words">
             {workflowReview.preview.sources_to_choose ? 'Available sources' : 'Sources'}{' · '}
@@ -1576,8 +1738,10 @@ export const ChatView: React.FC = () => {
         messages={messages} refreshKey={`${historyRevision}:${draftsRefresh}:${lastLocalUser?.id}:${lastLocalUser?.localTurn?.state}`}
         selected={draftEvidence} onSelection={setDraftEvidence}
         draftTarget={draftTarget} onDraftTarget={setDraftTarget}
-        reviewDraftId={reviewedWorkflow?.session === activeSessionId ? reviewedWorkflow.draftId : undefined}
-        reviewTurnId={reviewedWorkflow?.session === activeSessionId ? reviewedWorkflow.turn :
+        reviewDraftId={exactDraftReview ? undefined : exactOpenedWorkflow?.draftId}
+        activityReviewTurnId={exactDraftReview?.turn}
+        onBackToActivity={exactDraftReview ? backToActivity : undefined}
+        reviewTurnId={openedWorkflow ? exactOpenedWorkflow?.turn :
           lastLocalUser?.localTurn?.state === 'completed' ? lastLocalUser.id : undefined} />}
       {local && (savedImages.length > 0 || uploadingImage) && (
         <div className="flex flex-wrap items-center gap-3 border-t border-slate-200 px-5 py-2 text-xs text-slate-700">

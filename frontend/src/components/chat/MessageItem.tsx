@@ -39,6 +39,7 @@ function revealCitation(messageId: string, number: number) {
 interface MessageItemProps {
   message: ChatMessage;
   draftEvidenceAction?: React.ReactNode;
+  onBackToActivity?: () => void;
   renderEvidence?: (citation: Citation, location: string, renderDetails: (verified: Citation) => React.ReactNode) => React.ReactNode;
   onCloseEvidence?: (number: number) => void;
   onRetry?: (content: string) => void;
@@ -79,7 +80,7 @@ function numericSummary(event: ToolEvent) {
       /^Result: [0-9+.,eE-]+(?: (?:mm|cm|m|km|g|kg|s|min|h))?$/.test(summary) && !/[\r\n]/.test(summary)) return summary;
 }
 
-function ToolActivity({ message }: { message: ChatMessage }) {
+function ToolActivity({ message, onBackToActivity }: { message: ChatMessage; onBackToActivity?: () => void }) {
   const calls: { tool: string; id?: string; result?: ToolEvent }[] = [];
   for (const event of message.toolEvents ?? []) {
     if (!event || typeof event.tool !== 'string' || (event.type !== 'tool_start' && event.type !== 'tool_result')) continue;
@@ -109,7 +110,8 @@ function ToolActivity({ message }: { message: ChatMessage }) {
       : message.isStreaming && latest ? latest
         : resultStatus ?? (message.isStreaming ? 'Waiting for acknowledgement' : 'Details unavailable');
 
-  return <details className="mt-3 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs">
+  return <details id={onBackToActivity ? `workflow-tools-${message.id}` : undefined}
+    className="mt-3 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs">
     <summary className="cursor-pointer text-slate-700 focus-visible:outline">
       {message.activityFromHistory ? 'Saved activity' : 'Request activity'} · <strong aria-live={message.localPreview ? 'polite' : undefined}>{headline}</strong>
     </summary>
@@ -127,11 +129,14 @@ function ToolActivity({ message }: { message: ChatMessage }) {
               : call.result?.success === false ? 'Failed'
                 : call.result ? 'Outcome unknown' : message.isStreaming ? 'Running' : 'Outcome uncertain'}
             {summary && <span> · {summary}</span>}
+            {onBackToActivity && message.activityFromHistory && !summary && <span> · No separate tool receipt retained</span>}
           </li>;
         })}
       </ol>}
       {message.activityFromHistory && !calls.length && <p>No saved activity details were reported for this response.</p>}
       {pending && !message.isStreaming && <p>A tool started without a recorded outcome. Its effects may be unknown.</p>}
+      {onBackToActivity && <button type="button" className="text-blue-800 underline focus-visible:outline"
+        onClick={onBackToActivity}>Back to workflow activity</button>}
     </div>
   </details>;
 }
@@ -192,7 +197,7 @@ function SavedTaskStatus({ task }: { task: NonNullable<ChatMessage['savedTask']>
   </aside>;
 }
 
-export const MessageItem: React.FC<MessageItemProps> = ({ message, draftEvidenceAction, renderEvidence, onCloseEvidence, onRetry, onApprove, onReject }) => {
+export const MessageItem: React.FC<MessageItemProps> = ({ message, draftEvidenceAction, renderEvidence, onBackToActivity, onCloseEvidence, onRetry, onApprove, onReject }) => {
   const [copied, setCopied] = useState(false);
   const isUser = message.role === 'user';
 
@@ -294,7 +299,7 @@ export const MessageItem: React.FC<MessageItemProps> = ({ message, draftEvidence
           )}
           {message.localTurn?.workflow_progress?.length && !message.withheld ? (
             <p className="mt-1 text-xs text-slate-600">
-              {'Completed work: '}{message.localTurn.workflow_progress.map(step => ({
+              {'Saved checkpoints: '}{message.localTurn.workflow_progress.map(step => ({
                 retrieve: 'source retrieval', compare: 'comparison', vision: 'image analysis', evidence: 'evidence preparation',
               })[step]).join(', ')}
             </p>
@@ -321,7 +326,9 @@ export const MessageItem: React.FC<MessageItemProps> = ({ message, draftEvidence
     (!message.isStreaming && (message.workflowStatus === 'planning' || message.workflowStatus === 'executing' || message.workflowStatus === 'awaiting_approval'));
 
   return (
-    <div className="flex flex-col gap-2 max-w-5xl mx-auto px-2 py-3 font-sans">
+    <div id={onBackToActivity && !message.localPreview ? `workflow-reply-${message.id}` : undefined}
+      tabIndex={onBackToActivity && !message.localPreview ? -1 : undefined}
+      className="flex flex-col gap-2 max-w-5xl mx-auto px-2 py-3 font-sans">
       {/* Meta Header */}
       <div className="flex items-center justify-between w-full text-xs font-medium border-b border-slate-200 pb-2 mb-1">
         <div className="flex items-center gap-2">
@@ -334,6 +341,8 @@ export const MessageItem: React.FC<MessageItemProps> = ({ message, draftEvidence
             </span>
           )}
         </div>
+        {onBackToActivity && !message.localPreview && <button type="button" className="text-blue-800 underline focus-visible:outline"
+          onClick={onBackToActivity}>Back to workflow activity</button>}
         <span className="text-[10px] text-slate-500 font-bold">{message.timestamp}</span>
       </div>
 
@@ -510,6 +519,8 @@ export const MessageItem: React.FC<MessageItemProps> = ({ message, draftEvidence
           <section aria-label="Verified local citations" className="mt-3 space-y-2">
             <h3 className="text-xs font-semibold text-slate-700">Verified source citations</h3>
             {renderEvidence && <p className="text-xs text-slate-600">Expand a source to inspect the passage cited by this answer.</p>}
+            {onBackToActivity && <button type="button" className="text-xs text-blue-800 underline focus-visible:outline"
+              onClick={onBackToActivity}>Back to workflow activity</button>}
             {message.localKnowledge.citations.map(citation => {
               const location = citation.document_locator ? documentPosition(citation.document_locator)
                 : !Number.isSafeInteger(citation.line) || citation.line < 1 ? 'location unavailable'
@@ -563,7 +574,7 @@ export const MessageItem: React.FC<MessageItemProps> = ({ message, draftEvidence
             </div>
           </div>
         )}
-        {!message.withheld && <ToolActivity message={message} />}
+        {!message.withheld && <ToolActivity message={message} onBackToActivity={onBackToActivity} />}
         {!message.withheld && draftEvidenceAction}
       </div>
 

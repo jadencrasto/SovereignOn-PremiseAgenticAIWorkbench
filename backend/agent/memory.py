@@ -95,6 +95,9 @@ _LOCAL_IMAGE_FIELD = 'local_image_v1'
 def public_local_turn(record):
     fields = ('attempt', 'state', 'model', 'error_code', 'assistant_id')
     public = {key: record[key] for key in fields if key in record}
+    if 'template' in record:
+        saved = record['template']['history']
+        public['template'] = {'id': saved['id'], 'version': saved['version']}
     if record.get('tools_enabled') is False:
         public['tools_enabled'] = False
     if 'knowledge_scope' in record:
@@ -124,7 +127,7 @@ def public_local_turn(record):
 
 
 def is_local_workflow(record):
-    return 'workflow_intake' in record or 'draft_scope' in record
+    return bool({'workflow_intake', 'draft_scope', 'template'} & record.keys())
 
 
 def safe_tool_history(events):
@@ -355,6 +358,9 @@ class ConversationMemory:
                 if 'workflow_intake' in turn:
                     self._verified_workflow_intake(sid, (owner, active[sid]), message)
                     fields.add('workflow_intake')
+                if 'template' in turn:
+                    self._verified_template(sid, (owner, active[sid]), message)
+                    fields.add('template')
                 if state == 'completed' and set(turn) == fields | {'assistant_id'}:
                     expected_assistant = turn['assistant_id']
                     if not isinstance(expected_assistant, str) or not expected_assistant:
@@ -811,13 +817,17 @@ class ConversationMemory:
 
     @_synchronized
     def claim_local_turn(self, session_id, identity, turn_id, attempt, content, model, *, tools_enabled=True,
-                         knowledge_scope=None, image_ref=None, draft_scope=None, intake=None, clarification=None):
+                         knowledge_scope=None, image_ref=None, draft_scope=None, intake=None, clarification=None,
+                         template=None):
         """Atomically persist admission or return the existing attempt's state."""
         if self.stream_identity(session_id) != identity:
             raise PermissionError('Conversation unavailable')
         workflow = draft_scope is not None and draft_scope.workflow
         answer_only = bool(intake and intake.answer_only)
         waiting = bool(intake and intake.reason)
+        if template is not None and (attempt != 1 or knowledge_scope is None or image_ref or draft_scope
+                                     or clarification or waiting):
+            raise LocalTurnConflict('A template requires a new, source-bound turn.')
         if intake is not None and (not tools_enabled or (waiting and (knowledge_scope or image_ref or draft_scope))
                                    or (not waiting and not workflow and not (answer_only and knowledge_scope
                                                                           and not image_ref and not draft_scope))):
@@ -835,6 +845,8 @@ class ConversationMemory:
                 raise LocalTurnConflict('Turn ID is already bound to a different submission.')
             if record.get('tools_enabled', tools_enabled) is not tools_enabled:
                 raise LocalTurnConflict('Turn ID is already bound to a different tool preference.')
+            if self._verified_template(session_id, identity, turn) != template:
+                raise LocalTurnConflict('Turn ID is already bound to a different template invocation.')
             previous_intake = self._verified_workflow_intake(session_id, identity, turn)
             if clarification is not None:
                 from backend.agent.workflow_intake import clarify_intake
@@ -894,6 +906,10 @@ class ConversationMemory:
             record['workflow_intake'] = {
                 'intake': payload, 'mac': self._workflow_intake_mac(session_id, identity, turn, record, payload),
             }
+        if template is not None:
+            history = template.model_dump()
+            record['template'] = {'history': history, 'mac': self._template_history_mac(
+                session_id, identity, turn, record, history)}
         turn.extra_fields[LOCAL_TURN_FIELD] = record
         conv.extra_fields['updated_at'] = datetime.now(timezone.utc).isoformat()
         self._save()
@@ -906,6 +922,7 @@ class ConversationMemory:
         self._verified_local_image(session_id, identity, turn)
         self._verified_draft_scope(session_id, identity, turn)
         self._verified_workflow_intake(session_id, identity, turn)
+        self._verified_template(session_id, identity, turn)
         self._verified_workflow_checkpoint(session_id, identity, turn)
         return dict(turn.extra_fields[LOCAL_TURN_FIELD])
 
@@ -934,7 +951,7 @@ class ConversationMemory:
                     elif record['state'] == 'completed':
                         updated = conv.messages[index + 1].created_at
                     yield (conv.session_id, message.id, title, message.content[:180], record['state'],
-                           message.created_at, updated)
+                           message.created_at, updated, 'template' in record)
 
         with self._lock:
             return nlargest(offset + limit, candidates(),
@@ -999,6 +1016,34 @@ class ConversationMemory:
                 record['workflow_intake'] = previous
                 raise
         return public_local_turn(record)
+
+    def template_preview_mac(self, payload):
+        from backend.tools.local_drafts import _json
+
+        return hmac.new(self._provenance_key[1], _json(['local-template-preview-v1', payload]), hashlib.sha256).hexdigest()
+
+    def _template_history_mac(self, session_id, identity, turn, record, history):
+        from backend.tools.local_drafts import _json
+
+        fields = ['local-template-history-v1', session_id, *identity, turn.id, turn.content,
+                  record['model'], record['attempt'], record['knowledge_scope']['scope'], history]
+        return hmac.new(self._provenance_key[1], _json(fields), hashlib.sha256).hexdigest()
+
+    def _verified_template(self, session_id, identity, turn):
+        from backend.agent.workflow_templates import TemplateHistory
+
+        record = turn.extra_fields[LOCAL_TURN_FIELD]
+        if 'template' not in record:
+            return None
+        binding = record['template']
+        if (not isinstance(binding, dict) or binding.keys() != {'history', 'mac'}
+                or not isinstance(binding['mac'], str) or 'knowledge_scope' not in record or record['attempt'] != 1):
+            raise ValueError('Invalid workflow template history.')
+        history = TemplateHistory.model_validate(binding['history'])
+        if not hmac.compare_digest(binding['mac'], self._template_history_mac(
+                session_id, identity, turn, record, history.model_dump())):
+            raise ValueError('Invalid workflow template history proof.')
+        return history
 
     def _workflow_intake_mac(self, session_id, identity, turn, record, payload):
         from backend.tools.local_drafts import _json

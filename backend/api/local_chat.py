@@ -3,10 +3,12 @@
 import asyncio
 import base64
 import hashlib
+import hmac
 import json
 import logging
 import re
 import sqlite3
+import time
 from contextlib import aclosing
 from typing import Literal
 from uuid import UUID
@@ -22,12 +24,18 @@ from backend.agent.memory import LocalTurnConflict, is_local_workflow, public_lo
 from backend.agent.workflow_intake import (
     MAX_CLARIFICATION_REVISION, ClarificationReply, WorkflowIntake, clarify_intake, make_intake,
 )
+from backend.agent.workflow_templates import PreviewError, TemplateHistory, recipe_question, resolve_configuration
 from backend.api.chat import StreamingResponse
 from backend.auth.dependencies import get_current_user
 from backend.auth.request_context import dispatch_identity_resolver, request_tools_enabled
 from backend.health import routes as health
 from backend.health.capabilities import loopback_tags_url
-from backend.local_investigation_evidence import AnalysisSelection, EvidenceAdd, EvidenceChange, EvidenceStore
+from backend.local_investigation_evidence import AnalysisSelection, EvidenceAdd, EvidenceChange, EvidenceStore, report_input_manifest
+from backend.local_investigation_plan import ActionMutation, ConclusionMutation, InvestigationPlanStore
+from backend.local_investigation_reports import FinalInvestigationReports, ReportDecision
+from backend.local_investigation_suggestions import (
+    AdoptAction, AdoptConclusion, SavedSuggestionAnalysis, SuggestionReview, SuggestionStore, selected_rows,
+)
 from backend.local_investigations import (
     MAX_BODY as MAX_INVESTIGATION_BODY, InvestigationConflict, InvestigationContent, InvestigationId,
     InvestigationMissing, InvestigationPage, InvestigationRecord, InvestigationTransition, InvestigationUpdate, Lifecycle, VersionGuard,
@@ -390,8 +398,8 @@ def _investigation_store(request, user):
     return store
 
 
-async def _investigation_body(request, schema):
-    payload = await _read_knowledge_upload(request, MAX_INVESTIGATION_BODY, 'The investigation record is too large.')
+async def _investigation_body(request, schema, limit=MAX_INVESTIGATION_BODY):
+    payload = await _read_knowledge_upload(request, limit, 'The investigation record is too large.')
     try:
         return schema.model_validate(strict_json_loads(payload))
     except (ValueError, RecursionError):
@@ -423,9 +431,9 @@ async def create_investigation(request: Request, user=Depends(get_current_user))
 @router.get('/local-investigations', response_model=InvestigationPage)
 async def list_investigations(request: Request, user=Depends(get_current_user),
                               limit: int = Query(20, ge=1, le=50), offset: int = Query(0, ge=0, le=10_000),
-                              lifecycle: Lifecycle | None = None):
+                              lifecycle: Lifecycle | None = None, q: str = Query('', max_length=120)):
     store = _investigation_store(request, user)
-    return await _investigation_call(store.list, user.id, limit, offset, lifecycle)
+    return await _investigation_call(store.list, user.id, limit, offset, lifecycle, q)
 
 
 @router.get('/local-investigations/{investigation_id}', response_model=InvestigationRecord)
@@ -497,6 +505,203 @@ async def _association_view(request, user, store, investigation_id, expected=Non
     return record, output
 
 
+@router.get('/local-investigations/{investigation_id}/plan')
+async def get_investigation_plan(investigation_id: InvestigationId, request: Request, user=Depends(get_current_user),
+                                 expected_version: int = Query(..., ge=1, le=2**31 - 1)):
+    store = InvestigationPlanStore(_investigation_store(request, user).path)
+    record, associations = await _association_view(request, user, store, investigation_id, expected_version)
+    return await _investigation_call(store.plan, user.id, investigation_id, record.version, associations)
+
+
+async def _change_investigation_plan(investigation_id, request, user, schema):
+    store = InvestigationPlanStore(_investigation_store(request, user).path)
+    body = await _investigation_body(request, schema)
+    _investigation_store(request, user)
+    record = await _investigation_call(store.get, user.id, investigation_id)
+    await _investigation_call(store._guard, record, body.expected_version)
+    _, associations = await _association_view(request, user, store, investigation_id, body.expected_version)
+    return await _investigation_call(store.mutate, user.id, investigation_id, body, associations)
+
+
+@router.post('/local-investigations/{investigation_id}/conclusions')
+async def change_investigation_conclusion(investigation_id: InvestigationId, request: Request, user=Depends(get_current_user)):
+    return await _change_investigation_plan(investigation_id, request, user, ConclusionMutation)
+
+
+@router.post('/local-investigations/{investigation_id}/actions')
+async def change_investigation_action(investigation_id: InvestigationId, request: Request, user=Depends(get_current_user)):
+    return await _change_investigation_plan(investigation_id, request, user, ActionMutation)
+
+
+def _suggestion_store(request, user):
+    return SuggestionStore(_investigation_store(request, user).path)
+
+
+async def _saved_suggestion_version(request, user, store, investigation_id, expected):
+    record, _ = await _association_view(request, user, store, investigation_id, expected)
+    binding = await _investigation_call(store.model_binding, user.id, record.id, record.version)
+    if record.version == expected and binding:
+        analysis_id, selection, digest = binding
+        observed = health.local_chat_model_digest(request.app.state, selection)
+        if observed and observed != digest:
+            return await _investigation_call(store.withdraw_model, user.id, record.id, record.version, analysis_id)
+    return record.version
+
+
+@router.get('/local-investigations/{investigation_id}/suggestions')
+async def list_saved_suggestions(investigation_id: InvestigationId, request: Request, user=Depends(get_current_user),
+                                 expected_version: int = Query(..., ge=1, le=2**31 - 1),
+                                 offset: int = Query(0, ge=0, le=100_000), limit: int = Query(5, ge=1, le=10)):
+    store = _suggestion_store(request, user)
+    version = await _saved_suggestion_version(request, user, store, investigation_id, expected_version)
+    return await _investigation_call(store.history, user.id, investigation_id, version, offset, limit)
+
+
+@router.get('/local-investigations/{investigation_id}/suggestions/{suggestion_id}')
+async def get_saved_suggestion(investigation_id: InvestigationId, suggestion_id: InvestigationId, request: Request,
+                               user=Depends(get_current_user), expected_version: int = Query(..., ge=1, le=2**31 - 1)):
+    store = _suggestion_store(request, user)
+    version = await _saved_suggestion_version(request, user, store, investigation_id, expected_version)
+    return await _investigation_call(store.history, user.id, investigation_id, version, 0, 1, suggestion_id)
+
+
+@router.post('/local-investigations/{investigation_id}/suggestions/{suggestion_id}/{operation}')
+async def change_saved_suggestion(investigation_id: InvestigationId, suggestion_id: InvestigationId,
+                                  operation: Literal['review', 'adopt-conclusion', 'adopt-action'],
+                                  request: Request, user=Depends(get_current_user)):
+    store = _suggestion_store(request, user)
+    schema = {'review': SuggestionReview, 'adopt-conclusion': AdoptConclusion, 'adopt-action': AdoptAction}[operation]
+    body = await _investigation_body(request, schema)
+    record = await _investigation_call(store.get, user.id, investigation_id)
+    await _investigation_call(store._guard, record, body.expected_version)
+    binding = await _investigation_call(store.model_binding, user.id, record.id, record.version, suggestion_id)
+    if binding and binding[1] == body.model:
+        state = _require_local_viewer(request, user)
+        _local_review_model(state, body.model)
+        await health.refresh_local_inventory(state)
+        observed = health.local_chat_model_digest(state, body.model)
+        if observed and observed != binding[2]:
+            await _investigation_call(store.withdraw_model, user.id, record.id, record.version, binding[0])
+            raise HTTPException(409, 'The selected model identity changed.', headers={'X-Error-Code': 'SUGGESTION_MODEL_CHANGED'})
+        if not observed:
+            raise HTTPException(503, 'The local model identity is unavailable.', headers={'X-Error-Code': 'MODEL_UNAVAILABLE'})
+    _, associations = await _association_view(request, user, store, investigation_id, body.expected_version)
+    return await _investigation_call(store.change_suggestion, user.id, investigation_id, suggestion_id, body, associations)
+
+
+def _suggestion_locks(state):
+    locks = []
+    for name in ('historical_comparison_lock', 'conclusion_analysis_lock'):
+        lock = getattr(state, name, None)
+        if lock is None:
+            lock = asyncio.Lock()
+            setattr(state, name, lock)
+        locks.append(lock)
+    return locks
+
+
+@router.post('/local-investigations/{investigation_id}/suggestions/analyze')
+async def analyze_saved_suggestions(investigation_id: InvestigationId, request: Request, user=Depends(get_current_user)):
+    store = _suggestion_store(request, user)
+    body = await _investigation_body(request, SavedSuggestionAnalysis, MAX_CONCLUSION_BODY)
+    state = _require_local_viewer(request, user)
+    historical, conclusions = _suggestion_locks(state)
+    if historical.locked() or conclusions.locked():
+        raise HTTPException(409, 'An investigation analysis is already running.', headers={'X-Error-Code': 'SUGGESTION_BUSY'})
+    async with historical, conclusions:
+        record, rows = await _investigation_call(store.view, user.id, investigation_id)
+        await _investigation_call(store._guard, record, body.expected_version)
+        selected = await _investigation_call(selected_rows, record, body.current, rows)
+        corpus = _owned_knowledge(request, user)
+
+        def read_selected():
+            if _owned_knowledge(request, user) is not corpus:
+                raise HTTPException(409, 'The source registry changed.', headers={'X-Error-Code': 'SUGGESTION_EVIDENCE_CHANGED'})
+            return _resolve_associations(corpus, user.id, selected)
+
+        proofs, failures = read_selected()
+        if failures:
+            await _investigation_call(store.withdraw, user.id, investigation_id, record.version, failures)
+            raise HTTPException(409, 'Selected evidence changed.', headers={'X-Error-Code': 'SUGGESTION_EVIDENCE_CHANGED'})
+        model_router, model = _local_review_model(state, body.model)
+        saved_fields = record.content.model_dump(include=set(InvestigationContext.model_fields), exclude_none=True)
+        context = InvestigationContext.model_validate(saved_fields)
+        prompt_body = ConclusionAnalysis.model_construct(context=context)
+        try:
+            prompt, evidence, reported = conclusion_request(prompt_body, [proofs[item['id']] for item in selected], model)
+        except ConclusionLimit:
+            raise HTTPException(422, 'Choose fewer or shorter passages, or shorten the saved investigation context.',
+                                headers={'X-Error-Code': 'CONCLUSION_LIMIT'}) from None
+        manifest = {'schema_version': 1, 'context': context.model_dump(), 'evidence': [
+            {key: item[key] for key in ('id', 'version', 'role', 'reference', 'location', 'label')} for item in selected]}
+        analysis_id = None
+        changed = {}
+
+        def revalidate():
+            fresh, failures = read_selected()
+            if fresh != proofs or failures:
+                changed.update(failures)
+                raise HTTPException(409, 'Selected evidence changed.', headers={'X-Error-Code': 'SUGGESTION_EVIDENCE_CHANGED'})
+            if health.local_chat_model_digest(state, body.model) != manifest.get('model_digest'):
+                raise HTTPException(409, 'The selected model identity changed.', headers={'X-Error-Code': 'SUGGESTION_MODEL_CHANGED'})
+
+        async def before_dispatch():
+            nonlocal analysis_id
+            current = await _investigation_call(store.get, user.id, investigation_id)
+            await _investigation_call(store._guard, current, record.version)
+            manifest['model_digest'] = health.local_chat_model_digest(state, body.model)
+            analysis_id = await _investigation_call(store.begin, user.id, investigation_id, body, model, manifest)
+
+        async def record_failure(status):
+            if changed:
+                try:
+                    await _investigation_call(store.withdraw, user.id, investigation_id, record.version, changed)
+                except HTTPException:
+                    logger.info('Saved suggestion proof could not be withdrawn after analysis.')
+            if analysis_id is None:
+                return
+            try:
+                await _investigation_call(store.fail, user.id, investigation_id, analysis_id, status)
+            except HTTPException:
+                logger.info('Saved suggestion failure could not be recorded.')
+
+        try:
+            response = await _run_local_review(request, body.model, model_router, prompt, revalidate,
+                                               before_dispatch=before_dispatch)
+            try:
+                if response.provider != 'ollama' or response.model != model:
+                    raise ValueError('Unexpected model identity.')
+                suggestions = conclusion_suggestions(response.content, evidence, reported)
+                local_links = {passage_identity(item['reference']): {key: item[key] for key in ('id', 'version', 'role')}
+                               for item in selected}
+                for suggestion in suggestions:
+                    suggestion['evidence'] = [local_links[passage_identity(hit['reference'])] for hit in suggestion['evidence']]
+                    if suggestion['context']:
+                        suggestion['context'] = suggestion['context']['field']
+            except (ValueError, AttributeError, KeyError, TypeError, RecursionError):
+                raise HTTPException(502, 'The local response could not be grounded in the saved evidence.',
+                                    headers={'X-Error-Code': 'CONCLUSION_INVALID'}) from None
+            try:
+                await _wait_for_interpretation(request, health.refresh_local_inventory(state),
+                                               min(60, state.settings.model_timeout_seconds))
+            except TimeoutError:
+                raise HTTPException(504, 'Local model identity check timed out.',
+                                    headers={'X-Error-Code': 'MODEL_TIMEOUT'}) from None
+            revalidate()
+            if analysis_id is None or not manifest['model_digest']:
+                raise HTTPException(503, 'The local model identity is unavailable.', headers={'X-Error-Code': 'MODEL_UNAVAILABLE'})
+            result = await _investigation_call(store.complete, user.id, investigation_id, record.version,
+                                                analysis_id, suggestions)
+        except asyncio.CancelledError:
+            with anyio.CancelScope(shield=True):
+                await record_failure(499)
+            raise
+        except HTTPException as exc:
+            await record_failure(exc.status_code)
+            raise
+        return {**result, 'request_id': body.request_id, 'model': body.model}
+
+
 @router.get('/local-investigations/{investigation_id}/evidence')
 async def list_investigation_evidence(investigation_id: InvestigationId, request: Request, user=Depends(get_current_user),
                                       expected_version: int | None = Query(None, ge=1, le=2**31 - 1)):
@@ -553,8 +758,7 @@ async def create_investigation_report_snapshot(investigation_id: InvestigationId
     store = _evidence_store(request, user)
     body = await _investigation_body(request, VersionGuard)
     record, items = await _association_view(request, user, store, investigation_id, body.expected_version)
-    manifest = {'schema_version': 1, 'content': record.content.model_dump(), 'lifecycle': record.lifecycle,
-                'evidence': [{key: value for key, value in item.items() if key != 'proof'} for item in items]}
+    manifest = report_input_manifest(record, items)
     snapshot_id = await _investigation_call(store.snapshot, user.id, investigation_id, body.expected_version, 'report', manifest)
     return {'id': snapshot_id, 'investigation_id': record.id, 'version': record.version, **manifest}
 
@@ -565,6 +769,48 @@ async def get_investigation_snapshot(investigation_id: InvestigationId, snapshot
     store = _evidence_store(request, user)
     await _association_view(request, user, store, investigation_id)
     return await _investigation_call(store.get_snapshot, user.id, investigation_id, snapshot_id)
+
+
+def _final_report_store(request, user):
+    return FinalInvestigationReports(_investigation_store(request, user).path)
+
+
+@router.get('/local-investigations/{investigation_id}/reports')
+async def list_final_investigation_reports(investigation_id: InvestigationId, request: Request,
+                                           user=Depends(get_current_user),
+                                           expected_version: int = Query(..., ge=1, le=2**31 - 1),
+                                           before: int = Query(2**31, ge=1, le=2**31),
+                                           limit: int = Query(10, ge=1, le=20)):
+    store = _final_report_store(request, user)
+    record, _ = await _association_view(request, user, store, investigation_id, expected_version)
+    return await _investigation_call(store.page, user.id, investigation_id, record.version, before, limit)
+
+
+@router.get('/local-investigations/{investigation_id}/reports/{report_id}')
+async def get_final_investigation_report(investigation_id: InvestigationId, report_id: InvestigationId,
+                                         request: Request, user=Depends(get_current_user),
+                                         expected_version: int = Query(..., ge=1, le=2**31 - 1)):
+    store = _final_report_store(request, user)
+    record, _ = await _association_view(request, user, store, investigation_id, expected_version)
+    return await _investigation_call(store.detail, user.id, investigation_id, record.version, report_id)
+
+
+@router.post('/local-investigations/{investigation_id}/reports')
+async def generate_final_investigation_report(investigation_id: InvestigationId, request: Request,
+                                              user=Depends(get_current_user)):
+    store = _final_report_store(request, user)
+    body = await _investigation_body(request, VersionGuard)
+    _, items = await _association_view(request, user, store, investigation_id, body.expected_version)
+    return await _investigation_call(store.generate, user.id, investigation_id, body.expected_version, items)
+
+
+@router.post('/local-investigations/{investigation_id}/reports/{report_id}/review')
+async def review_final_investigation_report(investigation_id: InvestigationId, report_id: InvestigationId,
+                                            request: Request, user=Depends(get_current_user)):
+    store = _final_report_store(request, user)
+    body = await _investigation_body(request, ReportDecision)
+    await _association_view(request, user, store, investigation_id, body.expected_version)
+    return await _investigation_call(store.decide, user.id, investigation_id, report_id, body)
 
 
 @router.post('/local-investigations/{investigation_id}/historical-analysis')
@@ -1126,6 +1372,9 @@ class LocalChatRun:
         await health.refresh_local_inventory(self.app_state)
         self.check_access()
         readiness = health.model_readiness(self.app_state, model, capability)
+        bound_digest = getattr(self, 'template_model_digest', None)
+        if bound_digest is not None and health.local_chat_model_digest(self.app_state, model) != bound_digest:
+            raise LocalToolError('MODEL_UNAVAILABLE')
         if readiness["state"] != "available":
             code = "OLLAMA_UNAVAILABLE" if readiness["reason"] == "ollama_check_failed" else "MODEL_UNAVAILABLE"
             if capability == 'vision':
@@ -1289,7 +1538,116 @@ def _workflow_preview(state, body, identity, model, scope, image, draft, intake)
             'question': clarification['question'] if clarification else None}
 
 
+_TEMPLATE_PREVIEW_SECONDS = 300
+
+
+async def _template_context(request, user, session_id, turn_id, configuration):
+    state = _require_local_viewer(request, user)
+    memory = state.engine._memory
+    if not _valid_turn_id(turn_id):
+        raise HTTPException(422, 'A template requires a UUIDv4 turn ID.')
+    try:
+        identity = memory.stream_identity(session_id)
+    except PermissionError:
+        raise HTTPException(404, 'Conversation not found.') from None
+    if identity[0] != user.id:
+        raise HTTPException(404, 'Conversation not found.')
+    comparison = configuration.template_id == 'compare_documented_requirements'
+    model = '/'.join(state.model_router.resolve_model(None))
+    digest = None
+    if not comparison:
+        await health.refresh_local_inventory(state)
+        _require_local_viewer(request, user)
+        digest = health.local_chat_model_digest(state, model)
+        if not digest or health.model_readiness(state, model)['state'] != 'available':
+            raise HTTPException(503, 'The configured local text model is unavailable. Check Ollama and prepare a new preview.')
+    conversion = comparison and state.engine._tool_registry.allows_local_tool('unit_conversion', user.id, user.role)
+    if comparison and not conversion:
+        raise HTTPException(503, 'The local unit conversion capability is unavailable.')
+    try:
+        if memory.stream_identity(session_id) != identity:
+            raise PermissionError('Conversation changed.')
+        projection, scope = resolve_configuration(configuration, state.local_knowledge, user.id)
+        question = recipe_question(configuration)
+        question_parts(question)
+    except PermissionError:
+        raise HTTPException(404, 'Conversation not found.') from None
+    except PreviewError as exc:
+        raise HTTPException(exc.status, exc.detail) from None
+    except KnowledgeQuestionError:
+        raise HTTPException(422, _ERRORS['LOCAL_KNOWLEDGE_QUESTION']) from None
+    binding = {
+        'identity': identity, 'session': session_id, 'turn': turn_id, 'attempt': 1,
+        'preview': projection, 'scope': scope.model_dump(), 'objective': question, 'model': model,
+        'model_digest': digest, 'conversion': conversion, 'output': 'owned_cited_answer',
+    }
+    return state, identity, scope, comparison, binding
+
+
+async def prepare_template(request, user, body):
+    state, identity, _, _, binding = await _template_context(request, user, body.session_id, body.turn_id, body.configuration)
+    memory = state.engine._memory
+    try:
+        memory.read_local_turn(body.session_id, identity, body.turn_id)
+    except KeyError:
+        pass
+    except PermissionError:
+        raise HTTPException(404, 'Conversation not found.') from None
+    else:
+        raise HTTPException(409, 'Template preview requires a new turn.')
+    expires = int(time.time()) + _TEMPLATE_PREVIEW_SECONDS
+    return JSONResponse({**binding['preview'], 'state': 'confirmation_required', 'expires_at': expires,
+                         'preview': memory.template_preview_mac([binding, expires]),
+                         'objective': binding['objective'],
+                         'model': binding['model'] if binding['model_digest'] else None},
+                        headers={'Cache-Control': 'no-store'})
+
+
+async def _submit_template(body, request, user):
+    invocation = body.workflow_template
+    if (invocation is None or not invocation.confirmed or not body.session_id or body.attempt != 1
+            or body.model_fields_set - {'workflow_template', 'session_id', 'turn_id', 'attempt', 'stream', 'message'}):
+        raise HTTPException(403, 'An explicitly confirmed template preview and a new turn are required.')
+    now = int(time.time())
+    if not now < invocation.expires_at <= now + _TEMPLATE_PREVIEW_SECONDS:
+        raise HTTPException(409, 'Template preview expired. Prepare a new preview.')
+    state, identity, scope, comparison, binding = await _template_context(
+        request, user, body.session_id, body.turn_id, invocation.configuration)
+    memory, runs = state.engine._memory, state.local_chat_runs
+    expected = memory.template_preview_mac([binding, invocation.expires_at])
+    if body.message != binding['objective'] or not hmac.compare_digest(expected, invocation.preview):
+        raise HTTPException(409, 'Template preview mismatch. Prepare a new preview with current inputs.')
+    if int(time.time()) >= invocation.expires_at:
+        raise HTTPException(409, 'Template preview expired. Prepare a new preview.')
+    if comparison and sum(
+        bool(run.answer_only or run.draft_scope and run.draft_scope.workflow) and not run.task.done()
+        for run in runs.active.values()
+    ) >= 2 and (body.session_id, body.turn_id, 1) not in runs.active:
+        raise HTTPException(409, _ERRORS['LOCAL_WORKFLOW_BUSY'])
+    history = TemplateHistory(id=invocation.configuration.template_id, version=invocation.configuration.version,
+                              configuration_digest=hashlib.sha256(_json(binding)).hexdigest())
+    intake = WorkflowIntake(scope=scope, answer_only=True) if comparison else None
+    request_tools_enabled.set(False)
+    try:
+        state.local_knowledge.check_scope(user.id, scope)
+        record, admitted = memory.claim_local_turn(
+            body.session_id, identity, body.turn_id, 1, binding['objective'], binding['model'],
+            knowledge_scope=scope, tools_enabled=comparison, intake=intake, template=history)
+    except PermissionError:
+        raise HTTPException(404, 'Conversation not found.') from None
+    except (LocalTurnConflict, KnowledgeConflict) as exc:
+        raise HTTPException(409, str(exc), headers={'X-Error-Code': 'TURN_CONFLICT'}) from None
+    return await _respond_local_turn(body, request, state.engine, identity, binding['model'], scope, None, None,
+                                     comparison, intake, record, admitted, template_binding=binding)
+
+
 async def submit_local_chat(body, request, engine, model_router, *, clarification=None, preview=False):
+    if {'workflow_template', 'template_id'} & body.model_fields_set:
+        resolver = dispatch_identity_resolver.get()
+        user = resolver() if resolver else None
+        if preview or user is None or 'template_id' in body.model_fields_set:
+            raise HTTPException(403, 'Use the dedicated template preparation endpoint.')
+        return await _submit_template(body, request, user)
     if ((body.tools_enabled and "tools_enabled" in body.model_fields_set)
             or (body.planning_enabled and "planning_enabled" in body.model_fields_set)):
         raise HTTPException(403, "Local chat manages tool selection automatically.")
@@ -1537,12 +1895,25 @@ async def submit_local_chat(body, request, engine, model_router, *, clarificatio
     except (OSError, sqlite3.Error, ValueError):
         raise HTTPException(503, _ERRORS["CHAT_UNAVAILABLE"]) from None
 
+    return await _respond_local_turn(body, request, engine, identity, model, scope, image_ref, draft_scope,
+                                     tools_enabled, intake, record, admitted)
+
+
+async def _respond_local_turn(body, request, engine, identity, model, scope, image_ref, draft_scope,
+                              tools_enabled, intake, record, admitted, *, template_binding=None):
+    app_state = request.app.state
+    runs, memory = app_state.local_chat_runs, engine._memory
+    session_id, turn_id, attempt = body.session_id, body.turn_id, body.attempt or 1
+    objective = template_binding['objective'] if template_binding else body.message
     if admitted:
         run = LocalChatRun(app_state, engine, session_id, turn_id, attempt, identity, stream=body.stream,
                            tools_enabled=tools_enabled, knowledge_scope=scope, image_ref=image_ref, draft_scope=draft_scope,
-                           workflow_prompt=intake.execution_prompt(body.message) if intake else None,
+                           workflow_prompt=intake.execution_prompt(objective) if intake else None,
                            answer_only=bool(intake and intake.answer_only))
-        runs.start(run, body.message, model)
+        if template_binding:
+            run.template_model_digest = template_binding['model_digest']
+            run.template_comparison = template_binding['conversion']
+        runs.start(run, objective, model)
         if body.stream:
             return LocalChatStreamingResponse(run)
         await run.wait_for_completion(request.receive)

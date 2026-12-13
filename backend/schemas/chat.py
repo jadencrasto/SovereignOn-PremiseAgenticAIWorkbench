@@ -15,8 +15,9 @@ from __future__ import annotations
 
 from enum import Enum
 from typing import Optional, List, Any
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from backend.rag.local_knowledge import KnowledgeSourceIds
+from backend.agent.workflow_templates import TemplateInvocation
 from backend.tools.local_drafts import DraftTarget, EvidenceTurns
 
 
@@ -109,6 +110,16 @@ class ChatRequest(BaseModel):
     draft_turn_ids: EvidenceTurns | None = None
     draft_target: DraftTarget | None = None
     workflow_preview: str | None = Field(default=None, pattern=r'^[a-f0-9]{64}$')
+    workflow_template: TemplateInvocation | None = None
+    template_id: None = None
+
+    @model_validator(mode='before')
+    @classmethod
+    def restrict_template_envelope(cls, value):
+        if isinstance(value, dict) and value.get('workflow_template') is not None:
+            if value.keys() - {'workflow_template', 'session_id', 'turn_id', 'attempt', 'stream', 'message'}:
+                raise ValueError('Unsupported field in a workflow template request.')
+        return value
 
 
 # ---------------------------------------------------------------------------

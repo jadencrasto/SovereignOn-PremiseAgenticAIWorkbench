@@ -74,14 +74,14 @@ function environment(t) {
   const chat = load('api/chat.ts', { './client': client });
   const mounted = [];
   t.after(() => { mounted.reverse().forEach(view => view.unmount()); Object.assign(global, original); });
-  function mount(selected = citation, close = () => {}) {
+  function mount(selected = citation, close = () => {}, location = 'lines 4–6', props = {}) {
     const view = hooks();
     mounted.push(view);
     const { EvidenceInspection, evidenceKey } = load('components/chat/EvidenceInspection.tsx', {
       react: view.react, '../../api/chat': chat, '../../api/client': client,
     });
     const render = () => view.render(EvidenceInspection, { sessionId, messageId, citation: selected,
-      citationKey: evidenceKey(selected), location: 'lines 4–6', renderDetails: details, onClose: close });
+      citationKey: evidenceKey(selected), location, renderDetails: details, onClose: close, ...props });
     const html = () => renderToStaticMarkup(render());
     render();
     view.commit();
@@ -128,6 +128,97 @@ test('the same passage in a different assistant response cannot satisfy the sele
   assert.match(view.html(), /cited evidence is unavailable/);
   assert.doesNotMatch(view.html(), /different assistant evidence/);
 });
+
+test('retained spreadsheet evidence requires the exact sheet and range on the saved response', async t => {
+  const env = environment(t);
+  const locator = { format: 'xlsx', sheet: 'Operating Register', row: 4, range: 'A4:C4' };
+  const saved = { ...citation, label: 'register.xlsx', document_locator: locator };
+  const moved = { ...saved, document_locator: { ...locator, range: 'A5:C5', row: 5 }, excerpt: 'different row' };
+  let withdrawn = false;
+  global.fetch = async (url, options) => {
+    assert.equal(options.method ?? 'GET', 'GET');
+    if (url.endsWith('/local-knowledge')) return Response.json({ sources: [] });
+    assert.equal(url, `/api/chat/sessions/${sessionId}`);
+    return withdrawn ? staleReply() : reply([moved, { ...saved, excerpt: 'P-503 | Normal | 53' }]);
+  };
+  const view = env.mount(saved, undefined, 'Operating Register · range A4:C4');
+  await settle();
+  assert.match(view.html(), /Operating Register · range A4:C4/);
+  assert.match(view.html(), /P-503 \| Normal \| 53/);
+  assert.doesNotMatch(view.html(), /different row|cached private/);
+  withdrawn = true;
+  env.recheck();
+  await settle();
+  assert.match(view.html(), /Cited revision 3 is stale or unavailable/);
+  assert.doesNotMatch(view.html(), /P-503 \| Normal \| 53|cached private/);
+});
+
+test('only a verified saved attempt can issue a typed citation cue and recheck failure revokes it', async t => {
+  const env = environment(t);
+  const saved = { ...citation, start: 10, end: 33, document_locator: { format: 'pdf', page: 2, block: 1 } };
+  const origin = { owner: 'synthetic-owner', turnId: 'owned-turn', attempt: 1 };
+  const cues = [];
+  let allowed = true;
+  global.fetch = async () => allowed ? Response.json({ session_id: sessionId, messages: [
+    { id: origin.turnId, role: 'user', withheld: false, turn: { state: 'completed', attempt: 1, assistant_id: messageId } },
+    { id: messageId, role: 'assistant', withheld: false, local_knowledge: { state: 'grounded', citations: [saved] } },
+  ] }) : Response.json({}, { status: 403 });
+  const view = env.mount(saved, undefined, 'page 2 · block 1', { origin, onHandoff: cue => cues.push(cue) });
+  assert.doesNotMatch(view.html(), /Find in saved investigation/);
+  await settle();
+  const action = nodes(view.render()).find(node => node.props.children === 'Find in saved investigation');
+  action.props.onClick();
+  assert.equal(cues.length, 1);
+  assert.deepEqual([cues[0].owner, cues[0].sessionId, cues[0].turnId, cues[0].attempt, cues[0].messageId],
+    [origin.owner, sessionId, origin.turnId, 1, messageId]);
+  const { excerpt, number, ...identity } = saved;
+  assert.deepEqual(cues[0].citation, identity);
+  allowed = false;
+  env.recheck();
+  action.props.onClick();
+  await settle();
+  assert.equal(cues.length, 1);
+  assert.equal(cues[0].signal.aborted, true);
+  assert.doesNotMatch(view.html(), /Find in saved investigation/);
+});
+
+test('unmount revokes the citation cue and remount starts without a verified handoff', async t => {
+  const env = environment(t);
+  const saved = { ...citation, start: 10, end: 33, document_locator: { format: 'pdf', page: 2, block: 1 } };
+  const origin = { owner: 'synthetic-owner', turnId: 'turn', attempt: 1 };
+  let cue;
+  global.fetch = async () => Response.json({ session_id: sessionId, messages: [
+    { id: origin.turnId, role: 'user', withheld: false, turn: { state: 'completed', attempt: 1, assistant_id: messageId } },
+    { id: messageId, role: 'assistant', withheld: false, local_knowledge: { state: 'grounded', citations: [saved] } },
+  ] });
+  const old = env.mount(saved, undefined, 'page 2', { origin, onHandoff: value => { cue = value; } });
+  await settle();
+  nodes(old.render()).find(node => node.props.children === 'Find in saved investigation').props.onClick();
+  old.unmount();
+  assert.equal(cue.signal.aborted, true);
+  const remounted = env.mount(saved, undefined, 'page 2', { origin, onHandoff: () => {} });
+  assert.doesNotMatch(remounted.html(), /Find in saved investigation/);
+});
+
+for (const change of ['attempt', 'reply', 'span', 'session', 'locator']) {
+  test(`citation handoff rejects mismatched ${change}`, async t => {
+    const env = environment(t);
+    const saved = { ...citation, start: 10, end: 33,
+      document_locator: { format: 'xlsx', sheet: 'Register', row: 4, range: 'A4:C4' } };
+    const origin = { owner: 'synthetic-owner', turnId: 'owned-turn', attempt: 1 };
+    const exact = { ...saved };
+    if (change === 'span') exact.end++;
+    if (change === 'locator') exact.document_locator = { ...saved.document_locator, row: 5 };
+    global.fetch = async () => Response.json({ session_id: change === 'session' ? 'other' : sessionId, messages: [
+      { id: origin.turnId, role: 'user', withheld: false, turn: { state: 'completed',
+        attempt: change === 'attempt' ? 2 : 1, assistant_id: change === 'reply' ? 'other' : messageId } },
+      { id: messageId, role: 'assistant', withheld: false, local_knowledge: { state: 'grounded', citations: [exact] } },
+    ] });
+    const view = env.mount(saved, undefined, 'range A4:C4', { origin, onHandoff: () => assert.fail('unexpected cue') });
+    await settle();
+    assert.doesNotMatch(view.html(), /Find in saved investigation/);
+  });
+}
 
 test('withheld revision shows only the current revision number from the owner inventory', async t => {
   const env = environment(t);
@@ -255,6 +346,8 @@ test('Chat keeps citation text and makes only citations with supported exact loc
     { format: 'docx', table: 1, row: 3 }, { format: 'xlsx', sheet: 'Data', range: 'A4:D4', cell: 'B4' }]) {
     assert.match(render({ ...citation, document_locator: locator }), /Inspect evidence/);
   }
+  assert.match(render({ ...citation, document_locator: { format: 'xlsx', sheet: 'Operating Register',
+    row: 4, range: 'A4:C4' } }), /Operating Register · range A4:C4/);
 });
 
 test('selection belongs to the current conversation and account mount', () => {

@@ -1,4 +1,5 @@
 import type { ChatMessage } from '../../types';
+import type { TemplateInvocation } from '../../api/workflows';
 
 export const MAX_DRAFT_EVIDENCE_TURNS = 5;
 
@@ -27,6 +28,7 @@ export interface LocalSubmission {
   draft_turn_ids?: string[];
   draft_target?: { id: string; revision: number };
   workflow_preview?: string;
+  workflow_template?: TemplateInvocation;
 }
 
 export function isLocalDraftRequest(text: string): boolean {
@@ -60,7 +62,7 @@ export function createLocalSubmission(sessionId: string, message: string, model:
 
 export function retryLocalSubmission(sessionId: string, message?: ChatMessage): LocalSubmission | null {
   const turn = message?.localTurn;
-  if (!message || !turn || message.withheld || turn.state === 'completed' || turn.state === 'running' ||
+  if (!message || !turn || turn.template || message.withheld || turn.state === 'completed' || turn.state === 'running' ||
       turn.state === 'waiting_clarification' || turn.knowledge_scope_stale ||
       ['LOCAL_KNOWLEDGE_CHANGED', 'LOCAL_TOOL_UNAUTHORIZED', 'CONVERSATION_UNAVAILABLE',
         'LOCAL_WORKFLOW_CANCELLED', 'LOCAL_DRAFT_STALE_REVISION', 'LOCAL_DRAFT_TARGET_INVALID',

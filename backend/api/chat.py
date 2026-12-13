@@ -188,6 +188,8 @@ async def chat(
         from backend.api.local_chat import submit_local_chat
 
         return await submit_local_chat(body, request, engine, model_router)
+    if {"workflow_template", "template_id"} & body.model_fields_set:
+        raise HTTPException(403, "Workflow templates require the local development profile.")
     if 'knowledge_source_ids' in body.model_fields_set:
         raise HTTPException(403, 'Local knowledge requires the local development profile.')
     if {'draft_turn_ids', 'draft_target'} & body.model_fields_set:
@@ -2022,7 +2024,7 @@ async def read_session(
         if turn:
             turn_numbers[message.id] = len(turn_numbers) + 1
             try:
-                if 'image' in turn or 'draft_scope' in turn or 'workflow_intake' in turn:
+                if {'image', 'draft_scope', 'workflow_intake', 'template'} & turn.keys():
                     turn = engine._memory.read_local_turn(session_id, identity, message.id)
                 turn = local_runs.reconcile(engine._memory, session_id, identity, message.id, turn)
                 public_turn = public_local_turn(turn)

@@ -160,7 +160,9 @@ def test_v1_migration_rolls_back_and_can_retry(durable_environment, monkeypatch)
     retention.root = root
     history = local_history.LocalHistoryStore(retention, viewer)
     with closing(sqlite3.connect(history.path)) as db, db:
-        for table in ('investigation_snapshots', 'investigation_events', 'investigation_evidence', 'local_investigations'):
+        for table in ('investigation_final_reports', 'investigation_suggestions', 'investigation_suggestion_analyses',
+                      'investigation_conclusion_evidence', 'investigation_actions', 'investigation_conclusions',
+                      'investigation_snapshots', 'investigation_events', 'investigation_evidence', 'local_investigations'):
             db.execute(f'DROP TABLE {table}')
         db.execute('PRAGMA user_version=1')
         original = db.execute('SELECT id FROM users').fetchone()
@@ -181,7 +183,7 @@ def test_v1_migration_rolls_back_and_can_retry(durable_environment, monkeypatch)
     local_history.LocalHistoryStore(retention, viewer)
     local_history.LocalHistoryStore(retention, viewer)
     with closing(sqlite3.connect(history.path)) as db:
-        assert db.execute('PRAGMA user_version').fetchone() == (3,)
+        assert db.execute('PRAGMA user_version').fetchone() == (6,)
         assert db.execute('SELECT id FROM users').fetchone() == original
 
 

@@ -8,9 +8,10 @@ from uuid import uuid4
 from pydantic import Field, model_validator
 
 from backend.agent.sqlite_transaction import immediate_transaction, read_only_connection
+from backend.local_investigation_schema import invalidate_conclusion_evidence
 from backend.local_investigations import (
     MAX_VERSION, InvestigationConflict, InvestigationId, InvestigationMissing, InvestigationStore, StrictModel,
-    VersionGuard, append_investigation_event, unpack, utc_now,
+    VersionGuard, append_investigation_event, retire_suggestion_analysis, unpack, utc_now,
 )
 from backend.rag.local_conclusions import SelectedLocation, selected_location
 from backend.rag.local_knowledge import Citation
@@ -86,6 +87,11 @@ def _reference(reference):
     return reference.model_dump(exclude={'match_reasons'}, exclude_none=True)
 
 
+def report_input_manifest(record, associations):
+    return {'schema_version': 1, 'content': record.content.model_dump(), 'lifecycle': record.lifecycle,
+            'evidence': [{key: value for key, value in item.items() if key != 'proof'} for item in associations]}
+
+
 def _association(row):
     return {**dict(row), 'active': bool(row['active']),
             'reference': Citation.model_validate_json(row['reference']).model_dump(exclude_none=True),
@@ -115,10 +121,17 @@ class EvidenceStore(InvestigationStore):
         self._guard(record, body.expected_version, editable=body.operation != 'revalidate')
 
     @staticmethod
-    def _advance(conn, record, now):
+    def _advance(conn, record, now, *, suggestion_analysis=None):
         conn.execute('UPDATE local_investigations SET version=version+1, updated_at=? WHERE id=? AND owner_id=? AND version=?',
                      (now, record.id, record.owner_id, record.version))
-        return record.version + 1
+        version = record.version + 1
+        if suggestion_analysis is None:
+            retire_suggestion_analysis(conn, record, version, now)
+        else:
+            conn.execute("""UPDATE investigation_suggestion_analyses SET current_version=?,updated_at=?
+                            WHERE investigation_id=? AND owner_id=? AND id=?""",
+                         (version, now, record.id, record.owner_id, suggestion_analysis))
+        return version
 
     def add(self, owner, investigation_id, body, projection):
         with immediate_transaction(self.path, require_existing=True, full_sync=True) as conn:
@@ -174,6 +187,7 @@ class EvidenceStore(InvestigationStore):
                                         'previous_association_version': item['version'],
                                         'verification': status, 'review': review, 'rationale': rationale,
                                         'acknowledged_limitations': body.acknowledge_limitations})
+            invalidate_conclusion_evidence(conn, owner, investigation_id, version, [item], now)
             return version
 
     def withdraw(self, owner, investigation_id, expected, failures):
@@ -194,6 +208,7 @@ class EvidenceStore(InvestigationStore):
                              (status, now, owner, item['id'], investigation_id, owner))
                 append_investigation_event(conn, owner, investigation_id, version, f"{item['role']}_evidence_invalidated",
                                            {'association_id': item['id'], 'association_version': item['version'] + 1, 'verification': status})
+            invalidate_conclusion_evidence(conn, owner, investigation_id, version, rows, now)
             return version
 
     def events(self, owner, investigation_id, after, limit):
@@ -212,12 +227,16 @@ class EvidenceStore(InvestigationStore):
                         WHERE investigation_id=? AND owner_id=? AND request_id=?""",
                                            (investigation_id, owner, request_id)).fetchone():
                 raise InvestigationConflict('ANALYSIS_REQUEST_REPLAY', record.version, record.lifecycle)
-            snapshot_id, now = uuid4().hex, utc_now()
-            event_id = append_investigation_event(conn, owner, investigation_id, expected, kind + '_snapshot_created',
-                                                  {'snapshot_id': snapshot_id})
-            conn.execute('INSERT INTO investigation_snapshots VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-                         (snapshot_id, investigation_id, owner, expected, kind, request_id, event_id, now, _json(manifest)))
-            return snapshot_id
+            return self._insert_snapshot(conn, record, kind, manifest, request_id)
+
+    @staticmethod
+    def _insert_snapshot(conn, record, kind, manifest, request_id=None):
+        snapshot_id, now = uuid4().hex, utc_now()
+        event_id = append_investigation_event(conn, record.owner_id, record.id, record.version, kind + '_snapshot_created',
+                                              {'snapshot_id': snapshot_id})
+        conn.execute('INSERT INTO investigation_snapshots VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                     (snapshot_id, record.id, record.owner_id, record.version, kind, request_id, event_id, now, _json(manifest)))
+        return snapshot_id
 
     def get_snapshot(self, owner, investigation_id, snapshot_id):
         with read_only_connection(self.path) as conn:

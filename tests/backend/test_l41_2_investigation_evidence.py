@@ -200,7 +200,9 @@ def test_v2_preserves_records_on_interrupted_migration_and_retry(durable_environ
     history = local_history.LocalHistoryStore(retention, viewer)
     record = InvestigationStore(history.path).create(viewer.id, InvestigationContent.model_validate(CONTENT))
     with closing(sqlite3.connect(history.path)) as conn, conn:
-        for table in ('investigation_snapshots', 'investigation_events', 'investigation_evidence'):
+        for table in ('investigation_final_reports', 'investigation_suggestions', 'investigation_suggestion_analyses',
+                      'investigation_conclusion_evidence', 'investigation_actions', 'investigation_conclusions',
+                      'investigation_snapshots', 'investigation_events', 'investigation_evidence'):
             conn.execute(f'DROP TABLE {table}')
         conn.execute('DROP INDEX idx_investigation_identity_owner')
         conn.execute('PRAGMA user_version=2')
@@ -221,7 +223,7 @@ def test_v2_preserves_records_on_interrupted_migration_and_retry(durable_environ
     local_history.LocalHistoryStore(retention, viewer)
     assert InvestigationStore(history.path).get(viewer.id, record.id) == record
     with closing(sqlite3.connect(history.path)) as conn:
-        assert conn.execute('PRAGMA user_version').fetchone() == (3,)
+        assert conn.execute('PRAGMA user_version').fetchone() == (6,)
         assert conn.execute('PRAGMA foreign_key_check').fetchone() is None
 
 def test_evidence_event_failure_rolls_back_membership_and_investigation_version(durable_environment, capsys, monkeypatch):

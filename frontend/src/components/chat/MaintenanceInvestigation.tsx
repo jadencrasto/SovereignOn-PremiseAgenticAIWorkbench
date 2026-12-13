@@ -7,6 +7,9 @@ import { ConclusionSuggestionPanel, useConclusionSuggestions, type Suggestion } 
 import { InvestigationLibrary, InvestigationPersistenceControls, recordFields as fields, savedFields,
   useInvestigationPersistence, type PersistenceSession, type WorkingRecord } from './InvestigationPersistence';
 import { SavedComparisonPanel, SavedEvidencePanel, SavedReportInputs, useInvestigationAssociations } from './InvestigationAssociations';
+import { SavedInvestigationPlan, useSavedInvestigationPlan } from './SavedInvestigationPlan';
+import { SavedConclusionSuggestions, useSavedConclusionSuggestions } from './SavedConclusionSuggestions';
+import { SavedFinalInvestigationReport, useFinalInvestigationReport } from './SavedFinalInvestigationReport';
 import { HistoricalComparisonPanel, useHistoricalComparison, type CrossSuggestion } from './HistoricalComparison';
 import { HistoricalInvestigations, useHistoricalInvestigations } from './HistoricalInvestigations';
 import { CrossDocumentConsistency, type ComparisonProgress } from './CrossDocumentConsistency';
@@ -16,8 +19,9 @@ import { DEFAULT_TEMPLATE, EMPTY_VALUE, MAX_FIELD_ASSOCIATIONS, MAX_TEMPLATE_ASS
 import { applicableEventChecks, EventReviewControls, newMaintenanceEvent, TimelineEditor, TimelineEvents,
   type EventReview, type MaintenanceEvent, type TimelineEvidenceStatus } from './MaintenanceTimeline';
 
-import { base, MAX_ATTACHED, sourceKey, evidenceKey, matchesPassage, revalidateEvidence, searchEvidence, position, Passage,
+import { base, MAX_ATTACHED, sourceKey, evidenceKey, matchesPassage, matchesCitedPassage, revalidateEvidence, searchEvidence, position, Passage,
   type SourceRef, type Hit, type Selection, type EvidenceVerification } from './InvestigationEvidence';
+import type { CitationCue } from './EvidenceInspection';
 
 const analysisLabels = {
   possible_cause: 'Possible-cause wording',
@@ -71,8 +75,8 @@ function WorkspaceArea({ name, active, prefix, heading, children }: {
 
 type WorkspaceProps = { sources?: ComparisonSource[]; checking: boolean; model?: string };
 
-export function SavedMaintenanceInvestigation(props: WorkspaceProps) {
-  return <InvestigationLibrary>{(session, key) =>
+export function SavedMaintenanceInvestigation({ citationHandoff, ...props }: WorkspaceProps & { citationHandoff?: CitationCue }) {
+  return <InvestigationLibrary citationHandoff={citationHandoff}>{(session, key) =>
     <MaintenanceInvestigation key={key} {...props} session={session} />}</InvestigationLibrary>;
 }
 
@@ -93,8 +97,8 @@ export function MaintenanceInvestigation({ sources, checking, model, session }: 
     setSelectedTemplate(item.content.template);
     if (!created) { setCreated(true); navigate('overview'); }
   });
-  const associations = useInvestigationAssociations(persistence.saved,
-    JSON.stringify([checking, sources?.map(sourceKey).sort()]), persistence.observeVersion, model);
+  const evidenceInventory = JSON.stringify([checking, sources?.map(sourceKey).sort()]);
+  const associations = useInvestigationAssociations(persistence.saved, evidenceInventory, persistence.observeVersion, model);
   const [templateValues, setTemplateValues] = useState<TemplateValues>({});
   const [templateProof, setTemplateProof] = useState<EvidenceVerification>({});
   const [templateChecking, setTemplateChecking] = useState(false);
@@ -104,6 +108,7 @@ export function MaintenanceInvestigation({ sources, checking, model, session }: 
   const status = persistence.saved?.lifecycle ?? transientStatus;
   const [query, setQuery] = useState('');
   const [sourceChoice, setSourceChoice] = useState('');
+  const [ordinarySearch, setOrdinarySearch] = useState(false);
   const [results, setResults] = useState<Hit[]>();
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState('');
@@ -121,10 +126,18 @@ export function MaintenanceInvestigation({ sources, checking, model, session }: 
   const [report, setReport] = useState<ReportPreview>();
   const [hasGeneratedReport, setHasGeneratedReport] = useState(false);
   const [investigationOpen, setInvestigationOpen] = useState(false);
-  const [area, setArea] = useState<WorkArea>('overview');
+  const [area, setArea] = useState<WorkArea>(session?.initialArea ?? 'overview');
+  const savedPlan = useSavedInvestigationPlan(persistence.saved, area === 'conclusion', evidenceInventory, persistence.observeVersion);
+  const savedSuggestions = useSavedConclusionSuggestions(persistence.saved, model, evidenceInventory, persistence.observeVersion);
+  const finalReport = useFinalInvestigationReport(persistence.saved, area === 'report', evidenceInventory, persistence.observeVersion);
+  const hasUnsavedWork = Boolean(savedPlan.draft || savedSuggestions.draft || finalReport.draft ||
+    Object.keys(associations.drafts).length);
+  useEffect(() => {
+    session?.onDirty(persistence.dirty || hasUnsavedWork);
+  }, [persistence.dirty, hasUnsavedWork, session?.onDirty]);
   const [comparisonProgress, setComparisonProgress] = useState<ComparisonProgress>();
   const heading = useRef<HTMLHeadingElement>(null);
-  const focusArea = useRef(false);
+  const focusArea = useRef(Boolean(session?.initialArea));
   const prefix = useId();
   const reportRequest = useRef<AbortController | null>(null);
   const reportChecking = Boolean(report && report.evidence === undefined);
@@ -135,9 +148,18 @@ export function MaintenanceInvestigation({ sources, checking, model, session }: 
   const timelineRequest = useRef<AbortController | null>(null);
   const [timelineCheck, setTimelineCheck] = useState<{ pending?: boolean; failed?: boolean; evidence: EvidenceVerification }>({ evidence: {} });
   const inventoryReady = Boolean(sources && !checking);
-  const chosen = sources?.find(source => sourceKey(source) === sourceChoice);
+  const exactCue = ordinarySearch ? undefined : session?.citationSearch;
+  const scopeChoice = exactCue ? sourceKey(exactCue.citation) : sourceChoice;
+  const chosen = sources?.find(source => sourceKey(source) === scopeChoice);
   const sourceMissing = inventoryReady && Boolean(sourceChoice && !chosen);
   const isCurrent = (ref: SourceRef) => inventoryReady && sources?.some(source => sourceKey(source) === sourceKey(ref));
+  const exactAvailable = !!exactCue && !!session?.citationSearchAvailable && !exactCue.signal.aborted &&
+    persistence.saved?.owner_id === exactCue.owner &&
+    !!chosen?.passages && chosen.document?.format === exactCue.citation.document_locator?.format && inventoryReady;
+  const exactVersion = exactCue ? persistence.saved?.version : undefined;
+  const [searchedVersion, setSearchedVersion] = useState<number>();
+  const latestExact = useRef({ cue: exactCue, available: exactAvailable, version: exactVersion });
+  latestExact.current = { cue: exactCue, available: exactAvailable, version: exactVersion };
 
   const navigate = (next: WorkArea) => {
     if (next === area) return;
@@ -165,7 +187,8 @@ export function MaintenanceInvestigation({ sources, checking, model, session }: 
       searchRequest.current?.abort();
       searchRequest.current = null;
     };
-  }, [sources, checking]);
+    // An unconfirmed or changed citation must clear any displayed and outstanding exact search.
+  }, [sources, checking, exactCue, exactAvailable, exactVersion]);
 
   useEffect(() => {
     setVerified({});
@@ -201,7 +224,9 @@ export function MaintenanceInvestigation({ sources, checking, model, session }: 
   };
 
   const search = async () => {
-    if (!inventoryReady || sourceMissing || !query.trim() || searchRequest.current) return;
+    if (!inventoryReady || sourceMissing || !query.trim() || searchRequest.current ||
+        exactCue && (exactCue.signal.aborted || latestExact.current.cue !== exactCue ||
+          !latestExact.current.available || latestExact.current.version !== exactVersion)) return;
     const controller = new AbortController();
     searchRequest.current = controller;
     setSearching(true);
@@ -211,6 +236,13 @@ export function MaintenanceInvestigation({ sources, checking, model, session }: 
       const source = chosen && { source_id: chosen.source_id, revision: chosen.revision, digest: chosen.digest };
       const hits = await searchEvidence(query.trim(), source, controller.signal);
       if (controller.signal.aborted) return;
+      if (exactCue) {
+        if (exactCue.signal.aborted || latestExact.current.cue !== exactCue ||
+            !latestExact.current.available || latestExact.current.version !== exactVersion) return;
+        setSearchedVersion(exactVersion);
+        setResults(hits.filter(hit => matchesCitedPassage(hit, exactCue) && isCurrent(hit.reference)));
+        return;
+      }
       if (hits.some(hit => !isCurrent(hit.reference) || !matchesPassage(hit, hit) ||
           (source && sourceKey(hit.reference) !== sourceKey(source)))) {
         throw new Error('Unexpected search evidence identity');
@@ -232,7 +264,8 @@ export function MaintenanceInvestigation({ sources, checking, model, session }: 
 
   const collected = attached.filter(item => isCurrent(item.reference) && verified[evidenceKey(item.reference)]);
   const stale = attached.filter(item => inventoryReady && (!isCurrent(item.reference) || verified[evidenceKey(item.reference)] === null));
-  const currentResults = results?.filter(hit => isCurrent(hit.reference));
+  const currentResults = results?.filter(hit => isCurrent(hit.reference) &&
+    (!exactCue || exactAvailable && searchedVersion === exactVersion && matchesCitedPassage(hit, exactCue)));
   const context = {
     title: record.title?.trim() ?? '', problem: record.problem?.trim() ?? '',
     equipment: record.equipment?.trim() ?? '', description: record.description?.trim() ?? '',
@@ -890,12 +923,16 @@ export function MaintenanceInvestigation({ sources, checking, model, session }: 
           <div><dt className="font-medium">Maintenance timeline</dt><dd>{count(events.length, 'event')} · {reviewedEvents} reviewed · {flaggedEvents} flagged for clarification.{' '}
             {created && !events.length && navigateButton('timeline', 'Open timeline')}</dd></div>
           <div><dt className="font-medium">Conclusion and actions</dt><dd>
+            {session ? savedPlan.plan
+              ? `${savedPlan.plan.conclusions.length} saved conclusions · ${savedPlan.plan.actions.length} saved actions.`
+              : 'Open Conclusion and Actions to load the saved plan.' : <>
             {plan.entries.length} entries · {conclusionProgress.accepted} accepted · {conclusionProgress.pending} pending · {conclusionProgress.rejected} rejected.
             <br />{conclusionProgress.attention} entries with evidence requiring attention.
-            <br />{conclusionProgress.actionCounts.map(([state, total]) => `${state} ${total}`).join(' · ')}.{' '}
+            <br />{conclusionProgress.actionCounts.map(([state, total]) => `${state} ${total}`).join(' · ')}.</>}{' '}
             {navigateButton('conclusion', 'Open conclusion and actions')}</dd></div>
           <div><dt className="font-medium">Investigation report</dt><dd>{session
-            ? associations.report ? 'Saved report inputs captured.' : 'No current server report input snapshot.'
+            ? finalReport.page?.current_id ? 'Current final report available.'
+              : finalReport.page?.items.length ? 'Final report requires regeneration.' : 'Open Report to inspect saved report history.'
             : reportText}{' '}
             {created && review?.reviewStatus !== 'Reviewed' && navigateButton('report', 'Open report area')}</dd></div>
           <div><dt className="font-medium">Cross-document comparison</dt><dd>{comparisonProgress?.revisions || comparisonProgress?.entries || comparisonProgress?.passages
@@ -918,7 +955,7 @@ export function MaintenanceInvestigation({ sources, checking, model, session }: 
           </label>)}
         </div>
         {!created && <button type="button" className="rounded border px-2 py-1 disabled:opacity-50"
-          disabled={!record.title?.trim() || !record.problem?.trim() || Boolean(persistence.busy)}
+          disabled={!record.title?.trim() || !record.problem?.trim() || Boolean(persistence.busy || persistence.conflict)}
           onClick={() => {
             if (session) persistence.create();
             else { setCreated(true); navigate('overview'); }
@@ -946,8 +983,17 @@ export function MaintenanceInvestigation({ sources, checking, model, session }: 
           </div>
         </section>}
       </WorkspaceArea>
+      </fieldset>
       <WorkspaceArea {...panels} name="report">
-        {session && created ? <SavedReportInputs state={associations} dirty={persistence.dirty} /> : created ? (reportProps ? <InvestigationReport {...reportProps} /> : <div className="space-y-2">
+        {session && created ? <>
+          <SavedFinalInvestigationReport state={finalReport} dirty={persistence.dirty}
+            readOnly={persistence.saved?.lifecycle === 'archived' || !!persistence.busy} reloadInvestigation={persistence.reload} />
+          <details><summary>Report input diagnostics</summary>
+            <fieldset disabled={persistence.readOnly || !!persistence.busy}>
+              <SavedReportInputs state={associations} dirty={persistence.dirty} />
+            </fieldset>
+          </details>
+        </> : created ? (reportProps ? <InvestigationReport {...reportProps} /> : <div className="space-y-2">
           <p>{reportText}</p>
           {inspection.issue && <p role="alert">{inspection.issue}</p>}
           <button type="button" className="rounded border px-2 py-1 disabled:opacity-50"
@@ -955,6 +1001,7 @@ export function MaintenanceInvestigation({ sources, checking, model, session }: 
             onClick={() => void generateReport()}>Generate investigation report</button>
         </div>) : needsInvestigation}
       </WorkspaceArea>
+      <fieldset className="min-w-0" disabled={Boolean(persistence.busy || persistence.readOnly)}>
       <WorkspaceArea {...panels} name="timeline">
         {!created ? needsInvestigation :
         <section aria-label="Maintenance event timeline" className="space-y-2 border-t pt-2">
@@ -995,6 +1042,13 @@ export function MaintenanceInvestigation({ sources, checking, model, session }: 
         {!created ? needsInvestigation : <>
         <section aria-label="Search registered evidence" className="space-y-2 border-t pt-2">
           <h3 className="font-semibold">Search registered evidence</h3>
+          {exactCue && <div className="space-y-1">
+            <p>{exactAvailable ? <>Exact citation search · {chosen?.label} · Revision {exactCue.citation.revision}
+              {' '}· {position(exactCue.citation)}</> : 'The cited passage is unavailable for exact search.'}</p>
+            <button type="button" className="underline focus-visible:outline" onClick={() => {
+              clearSearch(); setOrdinarySearch(true); setQuery(''); setSourceChoice('');
+            }}>Use ordinary evidence search</button>
+          </div>}
           <p>Use an equipment tag, symptom or procedure term. Results are bounded lexical matches.</p>
           <div className="flex flex-wrap items-end gap-2">
             <label className="grid">Search terms
@@ -1004,16 +1058,16 @@ export function MaintenanceInvestigation({ sources, checking, model, session }: 
             {record.equipment?.trim() && <button type="button" className="underline" onClick={() => {
               clearSearch(); setQuery(record.equipment!.trim());
             }}>Use equipment identifier</button>}
-            <label className="grid">Source scope
+            {!exactCue && <label className="grid">Source scope
               <select className="rounded border p-1" value={sourceChoice}
                 onChange={event => { clearSearch(); setSourceChoice(event.target.value); }}>
                 <option value="">All registered sources</option>
                 {sourceChoice && !chosen && <option value={sourceChoice} disabled>Selected revision unavailable</option>}
                 {sources?.map(source => <option key={sourceKey(source)} value={sourceKey(source)}>{source.label} · rev. {source.revision}</option>)}
               </select>
-            </label>
+            </label>}
             <button type="button" className="rounded border px-2 py-1 disabled:opacity-50"
-              disabled={!inventoryReady || sourceMissing || !query.trim() || searching}
+              disabled={!inventoryReady || sourceMissing || !query.trim() || searching || !!exactCue && !exactAvailable}
               onClick={() => void search()}>Search passages</button>
           </div>
           {!inventoryReady && <p role="status">{checking ? 'Checking source availability…' : 'Source inventory unavailable.'}</p>}
@@ -1021,7 +1075,8 @@ export function MaintenanceInvestigation({ sources, checking, model, session }: 
           {chosen?.document?.status === 'partial' && <p>Extraction incomplete for this source. Only extracted passages can match.</p>}
           {searching && <p role="status">Searching registered passages…</p>}
           {searchError && <p role="alert">{searchError}</p>}
-          {inventoryReady && results?.length === 0 && <p>No matching evidence. Try a different term or source scope.</p>}
+          {inventoryReady && results?.length === 0 && <p>{exactCue ? 'The exact cited passage was not found. Try another search term.'
+            : 'No matching evidence. Try a different term or source scope.'}</p>}
           {inventoryReady && results && currentResults && currentResults.length < results.length &&
             <p role="status">Some search matches are no longer current. Search again for current passages.</p>}
           {inventoryReady && [...new Set(currentResults?.map(hit => hit.citation.source_id))].map(id => {
@@ -1035,8 +1090,11 @@ export function MaintenanceInvestigation({ sources, checking, model, session }: 
                 return <details key={key} className="py-1">
                   <summary className="cursor-pointer">Inspect {position(hit.citation)}</summary>
                   <Passage hit={hit} />
-                  <button type="button" className="underline disabled:opacity-50" disabled={selected || (session ? !associations.items || !!associations.busy : attached.length >= MAX_ATTACHED)}
+                  <button type="button" className="underline disabled:opacity-50" disabled={selected || (session
+                    ? persistence.readOnly || !associations.items || !!associations.busy : attached.length >= MAX_ATTACHED)}
                     onClick={() => {
+                      if (exactCue && (latestExact.current.cue !== exactCue || !latestExact.current.available ||
+                          latestExact.current.version !== searchedVersion || !matchesCitedPassage(hit, exactCue))) return;
                       if (session) void associations.add('current', hit);
                       else setAttached(current => current.length >= MAX_ATTACHED || current.some(item => evidenceKey(item.reference) === key)
                         ? current : [...current, { reference: hit.reference, citation: hit.citation }]);
@@ -1157,11 +1215,21 @@ export function MaintenanceInvestigation({ sources, checking, model, session }: 
           </div>}
         </section>}
       </WorkspaceArea>
+      </fieldset>
       <WorkspaceArea {...panels} name="conclusion">
-        {!created ? needsInvestigation : <>
-          {session ? <p>Conclusion and action planning here is transient and is excluded from saved report snapshots.</p> :
+        {!created ? needsInvestigation : session ? <>
+          {persistence.dirty && <p>Save investigation details before requesting or reviewing saved AI suggestions.</p>}
+          <SavedConclusionSuggestions state={savedSuggestions} model={model} associations={associations.items}
+            readOnly={persistence.readOnly || persistence.dirty || !!persistence.busy}
+            reloadInvestigation={persistence.reload} conclusions={savedPlan.plan?.conclusions.filter(row =>
+              row.review !== 'rejected' && row.review !== 'needs_clarification' &&
+              row.evidence.every(link => link.verification === 'verified') &&
+              (row.content.category !== 'Contradictions and inconsistencies' || row.content.resolution.trim()))} />
+          <SavedInvestigationPlan state={savedPlan} associations={associations.items} readOnly={persistence.readOnly || !!persistence.busy}
+            reloadInvestigation={persistence.reload} />
+        </> : <>
           <ConclusionSuggestionPanel state={suggestions} model={model} choices={templateChoices} disabled={Boolean(planEditor)}
-            onAdapt={adaptSuggestion} renderEvidence={item => renderLinkedEvidence(item, verified, 'conclusion')} />}
+            onAdapt={adaptSuggestion} renderEvidence={item => renderLinkedEvidence(item, verified, 'conclusion')} />
           <ConclusionWorkspace plan={plan} editor={adoption && !canAdopt ? undefined : planEditor} choices={templateChoices}
             unavailable={entry => entryUnavailable(entry)} renderEvidence={item => renderLinkedEvidence(item, verified, 'conclusion')}
             adopting={Boolean(adoption)} onEdit={editor => {
@@ -1170,6 +1238,7 @@ export function MaintenanceInvestigation({ sources, checking, model, session }: 
             }} onSave={savePlanEdit} />
         </>}
       </WorkspaceArea>
+      <fieldset className="min-w-0" disabled={Boolean(persistence.busy || persistence.readOnly)}>
       <WorkspaceArea {...panels} name="historical">
         <HistoricalInvestigations library={historical} created={created} equipment={record.equipment} symptoms={record.symptoms}
           savedLink={session ? { busy: !!associations.busy || !associations.items,
