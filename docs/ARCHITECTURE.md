@@ -1,10 +1,50 @@
 # Sovereign On-Premise Agentic AI Workbench — Architecture
 
 > **Project:** SIH26117  
-> **Version:** 0.1.0-internal  
-> **Last Updated:** 2026-08-28  
+> **Current overview:** L49.2
 
 ---
+
+## Current system overview
+
+The featured Windows demonstration uses the opt-in `local_dev` profile. `scripts/dev.ps1` launches `python -m backend` in the foreground. The FastAPI app serves the built React/TypeScript frontend and its API from one numeric loopback origin. The standard development profile can use a separate Vite frontend and a broader set of backend routes. [Local launcher](../scripts/dev.ps1) · [Backend entry point](../backend/__main__.py) · [App composition and route partition](../backend/main.py) · [Quick Start](../README.md#quick-start--windows-local-demo)
+
+| Area | Local demonstration | Standard profile |
+|---|---|---|
+| Agent execution | `ChatView` submits to `POST /api/chat`. `submit_local_chat` uses `LocalChatRuns` and `AgentEngine.local_chat_stream` for owned turns and attempts and streams events over SSE. The local registry and `PlanValidator` restrict tool execution. | Standard Chat and task routes use `TaskManager`, `TaskStore` and `AgentEngine.run_agent_task` for standard agent tasks. |
+| Models | `ModelRouter` restricts the local runtime to loopback Ollama. The configured roles, responding provider, observed inventory and successful inference are distinct. The document question recipe uses text inference. Deterministic comparison uses the existing conversion path. Image questions require an eligible vision model. | Standard routing has a separate configurable provider set. Capability checks and profile restrictions still apply. |
+| Knowledge and formats | `LocalKnowledge` stores registered source revisions and bounded passages. It retrieves by lexical matching against the selected scope and verifies citation receipts on owned reads. TXT/Markdown and parser-dependent PDF, DOCX and XLSX are supported within extraction limits. | Standard document intake and vector retrieval use the separate embedding and ChromaDB architecture. Standard Chat also has a bounded CSV attachment workflow. Local routes omit that workflow, and local source registration excludes CSV. |
+| State and review | History can be disposable or durable. Durable history supports owner-scoped saved investigations, role-specific evidence associations, saved conclusions/actions, versioned reports and explicit report review. Local draft revision approval is a separate decision. Timeline edits, equipment template values and historical source designations remain workspace-local. | Standard task state and approvals have their own contracts and storage. |
+| Access | A generated local viewer signs in with a run-specific password. Owned history, evidence, templates and investigation routes enforce authentication and resource scope. Versioned mutations and signed template admission enforce their own checks. | The standard profile has its own route and role boundaries. |
+
+Both profiles share the FastAPI and React application code, model/provider interfaces, agent infrastructure, and validation primitives. Profile-specific route registration and tool eligibility control what each profile can use. [Chat routing](../backend/api/chat.py) · [Agent engine](../backend/agent/engine.py) · [Model router](../backend/models/router.py) · [Capability checks](../backend/health/routes.py) · [Local Knowledge](../backend/rag/local_knowledge.py) · [Standard vector retrieval](../backend/rag/retriever.py) · [Local history](../backend/local_history.py)
+
+### Local demo data flow
+
+```text
+Registered sources → bounded extraction → source IDs, revisions and passages
+                                                ↓ exact selected scope
+Templates → signed preparation → explicit confirmation → atomic turn claim
+                                                              ↓
+                           LocalChatRuns → AgentEngine → Ollama or local tools
+                                                              ↓
+                           SSE activity → owned history → Outcome / Inspection
+                                                              ↓ deliberate search
+                           Saved investigation → explicit versioned attachment
+                                               → conclusions, actions, report review
+```
+
+The template catalog and preparation routes are `GET /api/chat/workflow-templates` and `POST /api/chat/workflow-templates/prepare`. Preparation binds the catalog version, owner/session/turn, exact source revisions and execution eligibility. Confirmed submission revalidates the binding before claim and dispatch. Verified evidence is tied to the selected attempt, source revision and locator. Subsequent authorized reads can withhold evidence after a source changes or is withdrawn. Opening prior work reads its owned records. A fresh run requires new preparation and confirmation. [Template routes](../backend/api/local_workflows.py) · [Signed admission and investigation routes](../backend/api/local_chat.py) · [Owned turn state](../backend/agent/memory.py) · [Activity and Outcome](../frontend/src/components/chat/LocalWorkflowActivity.tsx)
+
+Saved investigation attachment is an explicit, version-checked operation. Investigation report review stays separate from local draft approval and export. [Saved investigation UI](../frontend/src/components/chat/MaintenanceInvestigation.tsx) · [Evidence associations](../backend/local_investigation_evidence.py) · [Versioned reports](../backend/local_investigation_reports.py) · [Local draft routes](../backend/api/local_drafts.py)
+
+Protected RAG, protected artifact publication, the production launcher and production approval qualification remain restricted. R5.5 Windows native process containment and R6.4 durable provenance and production key custody remain open deployment gates.
+
+---
+
+## Historical standard-profile design notes
+
+The numbered sections below preserve the original 0.1.0-internal design overview from August 2026. They describe earlier architecture and planned features. Use the current overview above when evaluating the local demo.
 
 ## 1. System Overview
 

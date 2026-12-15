@@ -277,6 +277,7 @@ export function HistoricalInvestigations({ library, created, equipment, symptoms
     <p>Historical reports describe past observations and conditions. Compare applicability before using a passage as a reference.</p>
     <section className="space-y-2 rounded border p-2" aria-label="Registered report selection">
       <p>Designate an exact registered revision as a historical report for this investigation. Registered documents start unclassified.</p>
+      <p>Designations stay in this workspace. Explicitly attaching a passage to a saved investigation records it as historical evidence.</p>
       {!inventory.ready && <p role="status">The Local Knowledge inventory is unavailable or being refreshed.</p>}
       {inventory.ready && !eligible.length && <p>No registered sources with indexed passages are available.</p>}
       <label className="grid gap-1">Registered revision to designate

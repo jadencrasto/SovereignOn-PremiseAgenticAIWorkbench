@@ -1,0 +1,5 @@
+Meridian Process Systems (fictional) | Cooling Water Transfer Unit
+2026-03-18 | P-501 | Shift A maintenance log
+Observation: light residue was visible around the seal housing.
+Reported anomaly: the operator flagged the steady-load temperature reading for review.
+The residue observation does not establish a confirmed seal failure.

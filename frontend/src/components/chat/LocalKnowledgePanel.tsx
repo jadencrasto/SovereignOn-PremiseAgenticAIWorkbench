@@ -231,6 +231,8 @@ export function LocalKnowledgePanel({ available, checking, active, setActive, se
       {available && (
         <div className="mt-2 max-h-[38dvh] space-y-2 overflow-y-auto text-xs">
           <p>Registered sources are available for text matching in the local corpus. Composer image attachments are conversation inputs separate from the corpus.</p>
+          <p>Use bounded TXT or XLSX content within the local extraction limits. XLSX requires an available parser.
+            CSV attachments are a separate standard-profile Chat workflow. Local development does not expose CSV attachments or CSV registration.</p>
           {corpus && !loading && <p>Import formats · {formats.map(format => format.toUpperCase()).join(', ')}.
             {missingParsers.length > 0 && ` Unavailable parsers · ${missingParsers.map(format => format.toUpperCase()).join(', ')}.`}</p>}
           {loading && <p role="status">Loading local sources…</p>}

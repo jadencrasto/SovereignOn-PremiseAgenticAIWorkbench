@@ -1,0 +1,2 @@
+# Fixture hashes identify exact bytes across Windows and Unix checkouts.
+P501_* -text

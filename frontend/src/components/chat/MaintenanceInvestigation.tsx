@@ -962,6 +962,7 @@ export function MaintenanceInvestigation({ sources, checking, model, session }: 
           }}>{session ? 'Create saved investigation' : 'Create investigation'}</button>}
         {!created && <p>Enter a title and reported problem to create an investigation before generating a report.</p>}
       </section>
+      <p>Equipment template field values stay in this workspace and do not persist when you reopen the saved record.</p>
       <InvestigationTemplateForm selected={selectedTemplate} inspection={inspection} onSelect={setSelectedTemplate}
         choices={templateChoices} count={templateLinks.length} checking={templateChecking} error={templateError}
         canRevalidate={!reportChecking && inventoryReady && templateTargets.length > 0}
@@ -1006,6 +1007,7 @@ export function MaintenanceInvestigation({ sources, checking, model, session }: 
         {!created ? needsInvestigation :
         <section aria-label="Maintenance event timeline" className="space-y-2 border-t pt-2">
           <h3 className="font-semibold">Maintenance event timeline</h3>
+          <p>Timeline edits stay in this workspace and do not persist when you reopen the saved record.</p>
           <TimelineEvents events={events} evidence={item => renderTimelineEvidence(item, timelineVerification)}
             evidenceStatus={item => timelineEvidenceStatus(item, timelineVerification)}
             reviewStatus={event => eventReviewStatus(event, timelineVerification)}

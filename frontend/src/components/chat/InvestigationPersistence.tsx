@@ -194,6 +194,8 @@ export function InvestigationPersistenceControls({ state, valid }: {
           onClick={() => state.transition(operation)}>{label}</button>)}
     </div>}
     <p>The saved record includes the selected template. Template field values and timeline edits stay in this workspace.</p>
+    <p>Saved records retain explicitly attached evidence with its current or historical role, saved conclusions and actions,
+      and versioned reports with their review state.</p>
   </section>;
 }
 

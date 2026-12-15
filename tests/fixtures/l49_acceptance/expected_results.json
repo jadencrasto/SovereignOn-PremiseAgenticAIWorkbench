@@ -1,0 +1,91 @@
+{
+  "dataset_version": 1,
+  "fictional": true,
+  "company": "Meridian Process Systems",
+  "equipment": "P-501",
+  "system": "Cooling Water Transfer Unit",
+  "sources": {
+    "specification": {
+      "filename": "P501_Technical_Specification.pdf",
+      "format": "pdf",
+      "bytes": 3738,
+      "sha256": "79f1d4edb419acea84662440081904fdab0cc29d806b77470a3c14e2ff610814",
+      "printed_revision": "S1",
+      "facts": [
+        {"text": "P-501 normal operating pressure is 8 bar.", "value": 8, "unit": "bar", "locator": {"page": 1, "block": 1}},
+        {"text": "| Rated operating pressure | 9 bar |", "value": 9, "unit": "bar", "column": 2, "locator": {"page": 2, "table": 1, "row": 2}},
+        {"text": "| Maximum allowable operating pressure | 12 bar |", "value": 12, "unit": "bar", "column": 2, "locator": {"page": 2, "table": 1, "row": 3}},
+        {"text": "The normal operating temperature range is 10 to 50 degrees Celsius.", "value": [10, 50], "unit": "°C", "locator": {"page": 1, "block": 1}},
+        {"text": "P-501 inspection interval is 30 days.", "value": 30, "unit": "days", "locator": {"page": 1, "block": 1}}
+      ]
+    },
+    "procedure": {
+      "filename": "P501_Maintenance_Procedure.docx",
+      "format": "docx",
+      "bytes": 37079,
+      "sha256": "2a8b3a436c22a4229e2ca159e80c69418fe39e23e5a82987d59bf9c95d7ee620",
+      "printed_revision": "M1",
+      "facts": [
+        {"text": "P-501 normal operating temperature is 122 °F.", "value": 122, "unit": "°F", "locator": {"paragraph": 1}},
+        {"text": "P-501 inspection interval is 45 days.", "value": 45, "unit": "days", "locator": {"paragraph": 3}},
+        {"text": "| Lubrication | Date and lubricant record reference |", "locator": {"table": 1, "row": 2}},
+        {"text": "| Seal housing | Visible residue, location and repeat observation |", "locator": {"table": 1, "row": 3}}
+      ]
+    },
+    "register": {
+      "filename": "P501_Operating_Register.xlsx",
+      "format": "xlsx",
+      "bytes": 5065,
+      "sha256": "71bb210095c6d1f8927a24d76e0e36ea1a277c4181ab2bcfb521f0920a6719b4",
+      "facts": [
+        {"text": "| 2026-03-18 | P-501 | 8 | 53 | Normal | Steady-load sample flagged for review |", "value": 8, "unit": "bar", "column": 3, "locator": {"sheet": "Operating Register", "row": 2, "range": "A2:F2"}},
+        {"text": "| 2026-03-18 | P-501 | 8 | 53 | Normal | Steady-load sample flagged for review |", "value": 53, "unit": "°C", "column": 4, "locator": {"sheet": "Operating Register", "row": 2, "range": "A2:F2"}}
+      ]
+    },
+    "shift_log": {
+      "filename": "P501_Shift_Log.txt",
+      "format": "txt",
+      "bytes": 332,
+      "sha256": "6afa8bc61598d93f14e7adad5df374617502462669584813febc69fb04723947",
+      "facts": [
+        {"text": "Observation: light residue was visible around the seal housing.", "locator": {"line": 3}},
+        {"text": "Reported anomaly: the operator flagged the steady-load temperature reading for review.", "locator": {"line": 4}},
+        {"text": "The residue observation does not establish a confirmed seal failure.", "locator": {"line": 5}}
+      ]
+    },
+    "image": {
+      "filename": "P501_Equipment_Condition.png",
+      "format": "png",
+      "bytes": 18513,
+      "sha256": "f9ddd023bcfec1b81e7f72696ede4b941e2fc1e7a8d69e3b631cbd13add77068",
+      "width": 720,
+      "height": 420,
+      "intake": "Chat image attachment"
+    }
+  },
+  "deterministic": {
+    "document_analysis_evidence": {"source": "specification", "fact_index": 0, "question": "What is the P-501 normal operating pressure?"},
+    "temperature_comparison": {
+      "attribute": "temperature",
+      "left": {"source": "register", "fact_index": 1, "value": 53, "unit": "°C", "locator": {"sheet": "Operating Register", "row": 2, "range": "A2:F2", "cell": "D2"}},
+      "right": {"source": "procedure", "fact_index": 0, "value": 122, "unit": "°F", "locator": {"paragraph": 1}},
+      "conversion": {"from_unit": "°F", "to_unit": "°C", "input": 122, "result": 50},
+      "normalized_left": 53,
+      "normalized_right": 50,
+      "normalized_unit": "°C",
+      "relation": "greater_than",
+      "difference_for_human_check": 3
+    },
+    "partial_comparison": {"attribute": "temperature", "sources": ["register", "shift_log"], "state": "partial", "numeric_order": null},
+    "intentional_discrepancy": {"attribute": "inspection_interval", "specification_fact_index": 4, "procedure_fact_index": 1, "values_days": [30, 45]}
+  },
+  "model_dependent": {
+    "document_analysis": "Assess grounding in the single selected pressure statement. Wording may vary.",
+    "vision": "Look for a pump and motor illustration and a visible mark. The model may miss an annotation or express uncertainty."
+  },
+  "human_review_required": [
+    "Assess the temperature reading above the documented normal range without inferring compliance status.",
+    "Resolve which inspection interval applies. The specification and procedure intentionally differ.",
+    "Evaluate the observed residue. Its composition, origin, leak status and failure mode are unconfirmed."
+  ]
+}

@@ -104,6 +104,10 @@ export const ModelScanner: React.FC<{ compact?: boolean }> = ({ compact = false 
           <div><dt className="font-semibold">Embeddings</dt><dd className="break-all">{visibleModelId(configuredEmbedding?.id) ?? 'No model reported'}</dd>
             <dd className="text-xs text-slate-600">{embeddingStatus}</dd></div>
         </dl>
+        {local && <p className="mt-3 text-xs text-slate-600">
+          Local Registered Sources uses lexical retrieval without an embedding model. An embedding model listed in Ollama
+          confirms inventory only. Vector retrieval is a separate standard-profile path. Protected RAG remains restricted.
+        </p>}
         <p className="mt-3 text-xs text-slate-600">Image chat readiness · {imageChat.state === 'available' &&
           chatDisabled(capabilities, true, selectedVisionModel) ? 'Awaiting a current check for the selected model.' : runtime(imageChat)}</p>
       </section>
